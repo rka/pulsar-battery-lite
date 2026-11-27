@@ -1,7 +1,7 @@
 # Pulsar Battery Lite
 
-Tiny Windows tray app that shows the battery level of a Pulsar X2 CrazyLight.
-One portable exe, no installer, driver or runtime.
+Tiny Windows tray app that shows the battery level of a Pulsar CrazyLight
+wireless mouse. One portable exe, no installer, driver or runtime.
 
 ![Battery window (demo data)](docs/battery-window.png)
 
@@ -19,6 +19,22 @@ last known value.
 
 History is saved locally in `%LOCALAPPDATA%\PulsarBatteryLite\battery.csv`
 (30 days). The app only reads from the mouse; it never changes its settings.
+
+## Supported mice
+
+Pulsar's 8K CrazyLight family, all read through the same receiver protocol:
+
+| Line | Models |
+| --- | --- |
+| X2 | X2 CrazyLight **(tested)**, X2H, X2N, X2A, X2F, Lab X2F (Mini/Medium) |
+| Xlite / X3 | Xlite CrazyLight, X3 CrazyLight, X3 LHD CrazyLight (Mini/Medium/Large) |
+| X4 / X5 / LA-2 | X4, X5, CrazyLight LA-2 |
+| Signature | TenZ 1.0/2.0, Susanto-X 1.0/2.0, JV-X 1.0/2.0, ZywOo Gen.2, BUZZ-X, STA-X, CARPE-X, JINGGG-X, eS FS1 |
+| Editions | Pulsar By You XS-1, VSPO!, T1, PRX, The Finals, Bruce Lee, Pokémon, Blue Archive, Wild Scape, Rock/Volcano, BadseedTech, Feinmann F01 Noctua and others |
+
+Only the X2 CrazyLight has been tested. The others use the same read-only query
+and should work; if yours shows *unsupported mouse*, please open an issue.
+Older non-CrazyLight Pulsar mice are not supported.
 
 ## Build
 

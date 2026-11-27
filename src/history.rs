@@ -301,6 +301,7 @@ mod tests {
             percent: 80,
             charging: false,
             millivolts: Some(4100),
+            model: "X2 CrazyLight",
         };
         h.record(10000, b);
         h.record(10000, b);

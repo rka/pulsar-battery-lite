@@ -126,7 +126,7 @@ fn paths() -> Result<Vec<u16>, String> {
 
 pub fn read_battery() -> Result<Battery, String> {
     let list = paths()?;
-    let mut error = "X2 CrazyLight receiver not found".to_string();
+    let mut error = "Pulsar receiver not found".to_string();
     for path in list.split(|c| *c == 0).filter(|p| !p.is_empty()) {
         if !String::from_utf16_lossy(path)
             .to_ascii_lowercase()
@@ -180,14 +180,14 @@ pub fn read_battery() -> Result<Battery, String> {
             }
             let h = Handle(h);
             let attempt = (|| {
-                if !model::is_x2cl(&exchange(h.0, 1)?) {
-                    return Err("Receiver is paired to a different mouse".into());
-                }
+                let Some(name) = model::identify(&exchange(h.0, 1)?) else {
+                    return Err("Receiver is paired to an unsupported mouse".into());
+                };
                 let online = exchange(h.0, 3)?;
                 if online[6] != 1 || online[10] != 0 {
                     return Err("Mouse asleep or disconnected".into());
                 }
-                model::battery(&exchange(h.0, 4)?)
+                model::battery(&exchange(h.0, 4)?, name)
                     .ok_or_else(|| "Battery unavailable (mouse asleep or invalid response)".into())
             })();
             match attempt {

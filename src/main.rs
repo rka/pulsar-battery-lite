@@ -27,7 +27,8 @@ fn main() {
         let result = hid::read_battery();
         let text = match &result {
             Ok(b) => format!(
-                "Pulsar X2 CrazyLight: {}% | {} | {} mV",
+                "Pulsar {}: {}% | {} | {} mV",
+                b.model,
                 b.percent,
                 if b.charging { "charging" } else { "on battery" },
                 b.millivolts.map_or("unknown".into(), |v| v.to_string())

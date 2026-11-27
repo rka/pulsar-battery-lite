@@ -68,16 +68,18 @@ impl App {
     fn status(&self) -> String {
         match self.last {
             Some(b) if !self.stale => format!(
-                "X2CL: {}% - {}",
+                "{}: {}% - {}",
+                b.model,
                 b.percent,
                 if b.charging { "charging" } else { "on battery" }
             ),
             Some(b) => format!(
-                "X2CL: last known {}% ({} min ago); unavailable",
+                "{}: last known {}% ({} min ago); unavailable",
+                b.model,
                 b.percent,
                 self.last_time.map_or(0, |t| t.elapsed().as_secs() / 60)
             ),
-            None => format!("X2CL: {}", self.error),
+            None => format!("Pulsar: {}", self.error),
         }
     }
     fn update(&mut self, add: bool) {
@@ -160,8 +162,8 @@ impl App {
                                 "Time to charge your mouse"
                             },
                             &format!(
-                                "Your Pulsar X2CL is at {}%. Connect its USB cable to charge.",
-                                b.percent
+                                "Your Pulsar {} is at {}%. Connect its USB cable to charge.",
+                                b.model, b.percent
                             ),
                         );
                     }

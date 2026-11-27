@@ -1,5 +1,11 @@
 # Changes
 
+## 0.4.0
+
+- Support the whole Pulsar CrazyLight family (identity CID 87, models 1-125),
+  not just the X2 CrazyLight. The window header, tooltip and reminders show the
+  detected model. Only the X2 CrazyLight has been tested on hardware.
+
 ## 0.3.1
 
 - Simplify the battery window: remove the voltage rows, voltage graph, legend and

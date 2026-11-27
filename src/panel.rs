@@ -721,10 +721,12 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
             T40
         },
     );
-    g.text(3, 2, "PULSAR X2 CRAZYLIGHT", TEXT);
+    let name = header_name(snap.current.map_or("MOUSE", |b| b.model));
+    g.text(3, 2, &name, TEXT);
+    let cell_col = (3 + name.chars().count() as i32 + 2).max(24);
     match snap.current {
         Some(b) if live => {
-            let next = cells(&g, 24, 2, b.percent);
+            let next = cells(&g, cell_col, 2, b.percent);
             g.text(
                 next,
                 2,
@@ -732,7 +734,7 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
                 T75,
             );
         }
-        _ => g.text(24, 2, "OFFLINE", T40),
+        _ => g.text(cell_col, 2, "OFFLINE", T40),
     }
     let (status, status_color) = if snap.syncing {
         ("SYNCING", YELLOW)
@@ -954,6 +956,21 @@ unsafe fn graph(g: &Grid, s: &State, at: u64) {
     g.text_end(RIGHT, GRAPH_TOP + GRAPH_ROWS, "NOW", T50);
 }
 
+/// `PULSAR <MODEL>` in at most 30 columns so the cells and state still fit.
+fn header_name(model: &str) -> String {
+    let full = format!("PULSAR {}", model.to_uppercase());
+    let name = if full.chars().count() <= 30 {
+        full
+    } else {
+        model.to_uppercase()
+    };
+    if name.chars().count() <= 30 {
+        name
+    } else {
+        name.chars().take(29).chain(['…']).collect()
+    }
+}
+
 pub fn demo() -> Snapshot {
     let at = history::now();
     let mut samples = Vec::new();
@@ -984,6 +1001,7 @@ pub fn demo() -> Snapshot {
             percent: last.percent,
             charging: false,
             millivolts: last.millivolts,
+            model: "X2 CrazyLight",
         }),
         stale: false,
         syncing: false,
