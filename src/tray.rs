@@ -1,6 +1,8 @@
 use crate::{
     hid,
+    history::{self, History},
     model::{Battery, Notice, Reminders},
+    panel::{self, Panel, Snapshot},
 };
 use std::{
     mem::{size_of, zeroed},
@@ -22,6 +24,7 @@ const REFRESH: u32 = 100;
 const TEST: u32 = 101;
 const STARTUP: u32 = 102;
 const EXIT: u32 = 103;
+const OPEN: u32 = 104;
 const STARTUP_VALUE: &str = "PulsarBatteryLite";
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -49,6 +52,8 @@ struct App {
     taskbar_created: u32,
     smoke_output: Option<std::path::PathBuf>,
     icon_registered: bool,
+    history: History,
+    panel: Panel,
 }
 
 impl App {
@@ -138,6 +143,7 @@ impl App {
             self.busy = false;
             match result {
                 Ok(b) => {
+                    self.history.record(history::now(), b);
                     self.last = Some(b);
                     self.last_time = Some(Instant::now());
                     self.stale = false;
@@ -163,6 +169,7 @@ impl App {
                 }
             }
             self.update(false);
+            self.sync_panel();
             if let Some(output) = self.smoke_output.take() {
                 let notification = self.notify("Pulsar Battery Lite - test",
                     "Native Windows charge reminder test. Your real battery level has not triggered this notification.");
@@ -182,6 +189,15 @@ impl App {
             }
         }
     }
+    fn sync_panel(&self) {
+        self.panel.set(Snapshot {
+            current: self.last,
+            stale: self.stale,
+            samples: self.history.samples.clone(),
+            note: self.history.error.clone(),
+            demo: false,
+        });
+    }
     fn menu(hwnd: HWND, status_text: &str) -> u32 {
         unsafe {
             let menu = CreatePopupMenu();
@@ -191,6 +207,12 @@ impl App {
             let status = wide(status_text);
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                OPEN as usize,
+                wide("Battery status and history...").as_ptr(),
+            );
             AppendMenuW(
                 menu,
                 MF_STRING,
@@ -258,10 +280,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         // reference to App while either runs; a battery result can arrive meanwhile.
         if msg == CALLBACK {
             let event = (lp as u32) & 0xffff;
-            if event == WM_CONTEXTMENU || event == NIN_SELECT || event == (NIN_SELECT | 1) {
+            if event == WM_LBUTTONDBLCLK || event == (NIN_SELECT | 1) {
+                (*ptr).panel.show();
+                (*ptr).poll();
+                return 0;
+            }
+            if event == WM_CONTEXTMENU {
                 let status = (*ptr).status();
                 let command = App::menu(hwnd, &status);
                 match command {
+                    OPEN => {
+                        (*ptr).panel.show();
+                        (*ptr).poll();
+                    }
                     REFRESH => (*ptr).poll(),
                     TEST => {
                         (*ptr).notify("Mouse charge reminder (test)",
@@ -294,6 +325,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 app.receive();
                 return 0;
             }
+            panel::REFRESH_MESSAGE => {
+                app.poll();
+                return 0;
+            }
             WM_POWERBROADCAST if wp as u32 == 0x12 || wp as u32 == 7 => {
                 app.poll();
                 return 1;
@@ -317,13 +352,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-pub fn run(smoke_output: Option<std::path::PathBuf>) -> Result<(), String> {
+pub fn run(smoke_output: Option<std::path::PathBuf>, open: bool) -> Result<(), String> {
     unsafe {
         let mutex = CreateMutexW(null(), 0, wide("Local\\PulsarBatteryLite-rka").as_ptr());
         if mutex.is_null() {
             return Err("Cannot create application lock".into());
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if open {
+                let existing = FindWindowW(wide("PulsarBatteryLiteWindow").as_ptr(), null());
+                if !existing.is_null() {
+                    PostMessageW(existing, CALLBACK, 0, WM_LBUTTONDBLCLK as isize);
+                }
+            }
             CloseHandle(mutex);
             return Ok(());
         }
@@ -356,6 +397,14 @@ pub fn run(smoke_output: Option<std::path::PathBuf>) -> Result<(), String> {
             return Err("Cannot create tray window".into());
         }
         let (tx, rx) = mpsc::channel();
+        let panel = match Panel::new(hwnd) {
+            Ok(p) => p,
+            Err(e) => {
+                DestroyWindow(hwnd);
+                CloseHandle(mutex);
+                return Err(e);
+            }
+        };
         let mut app = Box::new(App {
             hwnd,
             icon: null_mut(),
@@ -370,6 +419,8 @@ pub fn run(smoke_output: Option<std::path::PathBuf>) -> Result<(), String> {
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             smoke_output,
             icon_registered: false,
+            history: History::load(),
+            panel,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *app as *mut App) as isize);
         app.update(true);
@@ -381,6 +432,10 @@ pub fn run(smoke_output: Option<std::path::PathBuf>) -> Result<(), String> {
             return Err("Windows could not add the tray icon".into());
         }
         app.poll();
+        app.sync_panel();
+        if open {
+            app.panel.show();
+        }
         SetTimer(hwnd, POLL, 120_000, None);
         let mut message: MSG = zeroed();
         let result = loop {
@@ -388,8 +443,10 @@ pub fn run(smoke_output: Option<std::path::PathBuf>) -> Result<(), String> {
             if r <= 0 {
                 break r;
             }
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+            if !app.panel.dialog_message(&message) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         };
         KillTimer(hwnd, POLL);
         KillTimer(hwnd, 2);

@@ -1,10 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod hid;
+mod history;
 mod model;
+mod panel;
 mod tray;
 
 fn main() {
+    unsafe {
+        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--preview-window") {
+        if let Err(e) = panel::preview() {
+            show_error(&e);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--check") {
         let result = hid::read_battery();
         let text = match &result {
@@ -35,7 +48,7 @@ fn main() {
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        show_error("Pulsar Battery Lite\n\nRun normally for the Windows tray.\n--check: read once\n--check --output FILE: save a diagnostic reading\n\nRight-click the tray icon for reminders, startup and Exit.");
+        show_error("Pulsar Battery Lite\n\nDouble-click the tray percentage for battery history.\n--open: show the battery window immediately\n--check: read once\n--check --output FILE: save a diagnostic reading\n--preview-window: illustrative UI demo (no history saved)\n\nRight-click the tray icon for reminders, startup and Exit.");
         return;
     }
     let smoke_output = if args.iter().any(|a| a == "--smoke-test") {
@@ -46,7 +59,7 @@ fn main() {
     } else {
         None
     };
-    if let Err(e) = tray::run(smoke_output) {
+    if let Err(e) = tray::run(smoke_output, args.iter().any(|a| a == "--open")) {
         show_error(&e);
     }
 }

@@ -9,10 +9,12 @@ connection is needed to run it.
 
 Double-click `pulsar-battery-lite.exe`. The battery percentage appears in the
 notification area beside the clock. It may initially be under the **^** overflow
-arrow; drag it onto the taskbar if desired. Hover for charge status. Click or
-right-click for the native Windows menu:
+arrow; drag it onto the taskbar if desired. Hover for charge status, **double-click
+the percentage** for the compact battery window, or right-click for the native
+Windows menu:
 
 - **Refresh battery now**: request a new reading.
+- **Battery status and history**: open the battery window.
 - **Test Windows charge reminder**: show a clearly labeled test notification.
 - **Start with Windows**: optional, off by default. This adds this executable to
   your current user's Windows startup registry key; click again to remove it.
@@ -22,6 +24,37 @@ Keep the executable in a permanent location before enabling startup. The source
 folder and Cargo are not needed to run the release executable. The executable
 does not install itself or create desktop shortcuts. Only one monitor runs per
 Windows session.
+
+## Battery window and history
+
+The small native GDI window takes inspiration from WALLHACK Terminal's sparse
+monospaced, black-and-white visual language. It uses Windows' built-in Consolas
+font, native buttons, DPI scaling and a dark system title bar. No browser engine,
+font download, graphics framework or new runtime dependency was added.
+
+- Current percentage and charging/connection state.
+- Step graph of actual readings, with **24H**, **7D**, and **30D** views. Charging
+  segments are amber; gaps longer than ten minutes are not connected.
+- Estimated time to empty, observed drain rate, and observation duration.
+- **Refresh**, **Hide**, Escape and the close button. Hiding/closing this window
+  leaves the tray monitor running. Choose **Exit** in the tray menu to stop it.
+
+The countdown is approximate and assumes the recent drain rate continues. It
+needs at least 30 minutes, a five-percentage-point fall, and three distinct charge
+levels in a continuous discharge segment. A linear fit uses at most the most
+recent six hours and is withheld for an inconsistent trend. Charging, an upward
+battery reading, or a gap over ten minutes starts a new segment. No countdown is
+shown while charging or when a live reading is unavailable.
+
+History begins when this version starts monitoring; earlier battery use is not
+invented. Readings are stored only on this PC in
+`%LOCALAPPDATA%\PulsarBatteryLite\battery.csv`. The in-memory history retains 30
+days, capped at 21,601 samples. A small CSV row is appended per successful reading;
+the file is compacted at startup and daily. This history stays local and is not
+sent to GitHub. To clear it, exit the app and delete that file.
+
+Run with `--open` to show the window immediately. If another instance is already
+running, this opens its window instead of starting a second monitor.
 
 ## Battery and reminders
 
@@ -75,10 +108,15 @@ Start-Process .\pulsar-battery-lite.exe -ArgumentList '--smoke-test --output nat
 Get-Content .\native-ui-check.txt
 ```
 
+For an explicitly labeled visual demo with illustrative history, run
+`pulsar-battery-lite.exe --preview-window`. The demo does not read the mouse, write
+history, or create a tray monitor. Closing its window exits the demo.
+
 ## Remove
 
 If enabled, uncheck **Start with Windows**, choose **Exit**, then delete the
-executable. Nothing else is installed. If the executable was removed first,
+executable. You can also delete `%LOCALAPPDATA%\PulsarBatteryLite` to remove saved
+battery history. If the executable was removed first,
 remove the `PulsarBatteryLite` value from
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 
@@ -87,6 +125,7 @@ remove the `PulsarBatteryLite` value from
 The battery packet layout was verified with the earlier native PowerShell probe
 on this mouse. Protocol and Windows HID references:
 
+- https://terminal.wallhack.com/ (visual inspiration; no assets or fonts copied)
 - https://github.com/darthsoup/PulsarBattery
 - https://github.com/ryanlewis/mousebatt
 - https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw
