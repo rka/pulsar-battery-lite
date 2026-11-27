@@ -1,5 +1,24 @@
 # Changes
 
+## 0.3.0
+
+- Redesign the battery window in WALLHACK Terminal's monochrome design language:
+  a borderless, character-grid panel with a dot-matrix percentage, ● battery cells,
+  dot-leader rows, tabs and key hints.
+- Show battery voltage (millivolts) and its mV/h trend; store voltage in history
+  and add a VOLTAGE graph.
+- Show a SYNCING state while a reading is in progress instead of OFFLINE.
+- Keyboard: Esc now hides the window (it was swallowed by dialog-message handling);
+  arrows/1–3 change range, Tab/V switch graph, R/F5 refresh.
+- Bucket the graph per column so the 30-day view no longer creates tens of
+  thousands of GDI pens per repaint, and cache the font instead of creating one
+  per text draw.
+- `--open` on a second launch can now bring the running window to the front.
+- Remove the minimize button that could strand the tool window with no taskbar entry.
+- Larger, sharper tray number: drawn at the real tray icon size (no 32→16 px
+  downscale) in Bahnschrift Bold Condensed, sized to fill the square by measured
+  ink bounds. Normal readings are pure white (black on a light taskbar).
+
 ## 0.2.0
 
 - Double-click the tray percentage to open a compact native battery window.

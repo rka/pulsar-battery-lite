@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::{LibraryLoader::*, Registry::*, Threading::*},
-    UI::{Shell::*, WindowsAndMessaging::*},
+    UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 
 const CALLBACK: u32 = WM_APP + 1;
@@ -43,6 +43,7 @@ struct App {
     icon: HICON,
     last: Option<Battery>,
     last_time: Option<Instant>,
+    last_at: Option<u64>,
     stale: bool,
     error: String,
     busy: bool,
@@ -67,9 +68,13 @@ impl App {
     fn status(&self) -> String {
         match self.last {
             Some(b) if !self.stale => format!(
-                "X2CL: {}% - {}",
+                "X2CL: {}% - {}{}",
                 b.percent,
-                if b.charging { "charging" } else { "on battery" }
+                if b.charging { "charging" } else { "on battery" },
+                b.millivolts.map_or(String::new(), |mv| format!(
+                    " - {:.3} V",
+                    mv as f64 / 1000.0
+                ))
             ),
             Some(b) => format!(
                 "X2CL: last known {}% ({} min ago); unavailable",
@@ -88,9 +93,9 @@ impl App {
         } else if self.last.is_some_and(|b| b.percent <= 20) {
             0xff7538
         } else if light_taskbar() {
-            0x202020
+            0x000000
         } else {
-            0xf5f5f5
+            0xffffff
         };
         let icon = unsafe { make_icon(&text, color) };
         if !icon.is_null() {
@@ -127,6 +132,7 @@ impl App {
             return;
         }
         self.busy = true;
+        self.sync_panel();
         let tx = self.tx.clone();
         let hwnd = self.hwnd as usize;
         std::thread::spawn(move || {
@@ -143,8 +149,10 @@ impl App {
             self.busy = false;
             match result {
                 Ok(b) => {
-                    self.history.record(history::now(), b);
+                    let at = history::now();
+                    self.history.record(at, b);
                     self.last = Some(b);
+                    self.last_at = Some(at);
                     self.last_time = Some(Instant::now());
                     self.stale = false;
                     self.error.clear();
@@ -193,6 +201,9 @@ impl App {
         self.panel.set(Snapshot {
             current: self.last,
             stale: self.stale,
+            syncing: self.busy,
+            read_at: self.last_at,
+            error: (!self.error.is_empty()).then(|| self.error.clone()),
             samples: self.history.samples.clone(),
             note: self.history.error.clone(),
             demo: false,
@@ -362,6 +373,11 @@ pub fn run(smoke_output: Option<std::path::PathBuf>, open: bool) -> Result<(), S
             if open {
                 let existing = FindWindowW(wide("PulsarBatteryLiteWindow").as_ptr(), null());
                 if !existing.is_null() {
+                    // This process was just launched by the user, so it may hand
+                    // foreground rights to the running monitor's window.
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(existing, &mut pid);
+                    AllowSetForegroundWindow(pid);
                     PostMessageW(existing, CALLBACK, 0, WM_LBUTTONDBLCLK as isize);
                 }
             }
@@ -410,6 +426,7 @@ pub fn run(smoke_output: Option<std::path::PathBuf>, open: bool) -> Result<(), S
             icon: null_mut(),
             last: None,
             last_time: None,
+            last_at: None,
             stale: true,
             error: "checking battery...".into(),
             busy: false,
@@ -443,10 +460,8 @@ pub fn run(smoke_output: Option<std::path::PathBuf>, open: bool) -> Result<(), S
             if r <= 0 {
                 break r;
             }
-            if !app.panel.dialog_message(&message) {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
         };
         KillTimer(hwnd, POLL);
         KillTimer(hwnd, 2);
@@ -541,76 +556,134 @@ fn light_taskbar() -> bool {
     value == 1
 }
 
-unsafe fn make_icon(text: &str, rgb: u32) -> HICON {
+/// The notification area shows icons at the small-icon size for the system DPI
+/// (16 px at 100%). Drawing at exactly that size avoids a blurry downscale.
+fn tray_icon_size() -> i32 {
+    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()).clamp(16, 64) }
+}
+
+/// Renders `text` as large as it fits in a `size`×`size` icon. Each candidate font
+/// is drawn into a scratch bitmap and its real ink bounds measured, so digits use
+/// the whole square instead of the font's padded line box. Readings use
+/// a condensed face because the square is limited by width.
+pub(crate) unsafe fn make_icon_sized(text: &str, rgb: u32, size: i32) -> HICON {
+    let (sw, sh) = (size * 4, size * 3);
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
         return null_mut();
     }
     let mut info: BITMAPINFO = zeroed();
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = 32;
-    info.bmiHeader.biHeight = -32;
+    info.bmiHeader.biWidth = sw;
+    info.bmiHeader.biHeight = -sh;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     let mut bits = null_mut();
-    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if bitmap.is_null() {
+    let scratch = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if scratch.is_null() {
         DeleteDC(dc);
         return null_mut();
     }
-    let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, 32 * 32);
-    pixels.fill(0);
-    let old_bitmap = SelectObject(dc, bitmap);
-    let font = CreateFontW(
-        if text.len() > 2 { -18 } else { -22 },
-        0,
-        0,
-        0,
-        FW_BOLD as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        ANTIALIASED_QUALITY as u32,
-        DEFAULT_PITCH as u32,
-        wide("Segoe UI").as_ptr(),
-    );
-    let old_font = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, 0xffffff);
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: 32,
-        bottom: 32,
-    };
-    let mut text = wide(text);
-    DrawTextW(
-        dc,
-        text.as_mut_ptr(),
-        -1,
-        &mut rect,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    GdiFlush();
-    for pixel in pixels {
-        let a = (*pixel & 255)
-            .max((*pixel >> 8) & 255)
-            .max((*pixel >> 16) & 255);
-        *pixel = (a << 24)
-            | ((((rgb >> 16) & 255) * a / 255) << 16)
-            | ((((rgb >> 8) & 255) * a / 255) << 8)
-            | ((rgb & 255) * a / 255);
+    let ink = std::slice::from_raw_parts_mut(bits as *mut u32, (sw * sh) as usize);
+    let old_bitmap = SelectObject(dc, scratch);
+    // Condensed digits are taller for the same width; the icon is width-bound.
+    let faces = [
+        "Bahnschrift Bold Condensed",
+        "Bahnschrift SemiBold Condensed",
+        "Bahnschrift Condensed",
+        "Arial Narrow",
+        "Segoe UI",
+    ];
+    let face = faces
+        .iter()
+        .find(|f| crate::panel::has_font(dc, f))
+        .copied()
+        .unwrap_or("Segoe UI");
+    let face = wide(face);
+    let mut text16: Vec<u16> = text.encode_utf16().collect();
+    let coverage = |p: u32| (p & 255).max((p >> 8) & 255).max((p >> 16) & 255);
+    let mut bounds = None;
+    // Largest font whose ink fits; em sizes are ~1.4× the digit height.
+    for em in (size / 2..=size * 2).rev() {
+        let font = CreateFontW(
+            -em,
+            0,
+            0,
+            0,
+            FW_BOLD as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_TT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            ANTIALIASED_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            face.as_ptr(),
+        );
+        let old_font = SelectObject(dc, font);
+        ink.fill(0);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0xffffff);
+        TextOutW(
+            dc,
+            size / 2,
+            size / 4,
+            text16.as_mut_ptr(),
+            text16.len() as i32,
+        );
+        GdiFlush();
+        SelectObject(dc, old_font);
+        DeleteObject(font);
+        let (mut x0, mut y0, mut x1, mut y1) = (sw, sh, -1, -1);
+        for y in 0..sh {
+            for x in 0..sw {
+                if coverage(ink[(y * sw + x) as usize]) > 24 {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        if x1 < 0 {
+            continue;
+        }
+        if x1 - x0 < size && y1 - y0 < size {
+            bounds = Some((x0, y0, x1, y1));
+            break;
+        }
     }
-    SelectObject(dc, old_font);
     SelectObject(dc, old_bitmap);
-    DeleteObject(font);
     DeleteDC(dc);
-    let mask = CreateBitmap(32, 32, 1, 1, [0u8; 128].as_ptr().cast());
-    if mask.is_null() {
-        DeleteObject(bitmap);
+    let Some((x0, y0, x1, y1)) = bounds else {
+        DeleteObject(scratch);
+        return null_mut();
+    };
+    // Centre the measured ink with whole-pixel offsets (no resampling blur).
+    let ox = x0 - (size - (x1 - x0 + 1)) / 2;
+    let oy = y0 - (size - (y1 - y0 + 1)) / 2;
+    let mut pixels = vec![0u32; (size * size) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let (sx, sy) = (x + ox, y + oy);
+            if sx < 0 || sy < 0 || sx >= sw || sy >= sh {
+                continue;
+            }
+            let a = coverage(ink[(sy * sw + sx) as usize]);
+            pixels[(y * size + x) as usize] = (a << 24)
+                | ((((rgb >> 16) & 255) * a / 255) << 16)
+                | ((((rgb >> 8) & 255) * a / 255) << 8)
+                | ((rgb & 255) * a / 255);
+        }
+    }
+    DeleteObject(scratch);
+    let color = CreateBitmap(size, size, 1, 32, pixels.as_ptr().cast());
+    let mask_bits = vec![0u8; (((size + 15) / 16) * 2 * size) as usize];
+    let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr().cast());
+    if color.is_null() || mask.is_null() {
+        DeleteObject(color);
+        DeleteObject(mask);
         return null_mut();
     }
     let icon_info = ICONINFO {
@@ -618,10 +691,14 @@ unsafe fn make_icon(text: &str, rgb: u32) -> HICON {
         xHotspot: 0,
         yHotspot: 0,
         hbmMask: mask,
-        hbmColor: bitmap,
+        hbmColor: color,
     };
     let icon = CreateIconIndirect(&icon_info);
     DeleteObject(mask);
-    DeleteObject(bitmap);
+    DeleteObject(color);
     icon
+}
+
+unsafe fn make_icon(text: &str, rgb: u32) -> HICON {
+    make_icon_sized(text, rgb, tray_icon_size())
 }

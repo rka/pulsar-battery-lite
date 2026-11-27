@@ -18,6 +18,11 @@ fn main() {
         }
         return;
     }
+    #[cfg(debug_assertions)]
+    if let Some(i) = args.iter().position(|a| a == "--icon-sheet") {
+        icon_sheet(args.get(i + 1).map_or("icons.bmp", String::as_str));
+        return;
+    }
     if args.iter().any(|a| a == "--check") {
         let result = hid::read_battery();
         let text = match &result {
@@ -74,5 +79,84 @@ fn show_error(text: &str) {
             title.as_ptr(),
             0,
         );
+    }
+}
+
+/// Debug aid: draws tray icons at 100–200% sizes on dark and light taskbar colours.
+#[cfg(debug_assertions)]
+fn icon_sheet(path: &str) {
+    use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+    let cases = [
+        ("100", 0xffffff),
+        ("84", 0xffffff),
+        ("7", 0xff7538),
+        ("19", 0xff7538),
+        ("62", 0x40c060),
+        ("?", 0x909090),
+        ("100", 0x000000),
+    ];
+    let sizes = [16, 20, 24, 32];
+    let (cell, w) = (40, 40 * 7);
+    let h = cell * sizes.len() as i32;
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(
+            dc,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        SelectObject(dc, bmp);
+        for (row, size) in sizes.iter().enumerate() {
+            for (col, (text, rgb)) in cases.iter().enumerate() {
+                let bg = if *rgb == 0 { 0xf3f3f3 } else { 0x1c1c1c };
+                let r = windows_sys::Win32::Foundation::RECT {
+                    left: col as i32 * cell,
+                    top: row as i32 * cell,
+                    right: (col as i32 + 1) * cell,
+                    bottom: (row as i32 + 1) * cell,
+                };
+                let brush = CreateSolidBrush(bg);
+                FillRect(dc, &r, brush);
+                DeleteObject(brush);
+                let icon = tray::make_icon_sized(text, *rgb, *size);
+                DrawIconEx(
+                    dc,
+                    r.left + (cell - size) / 2,
+                    r.top + (cell - size) / 2,
+                    icon,
+                    *size,
+                    *size,
+                    0,
+                    std::ptr::null_mut(),
+                    DI_NORMAL,
+                );
+                DestroyIcon(icon);
+            }
+        }
+        GdiFlush();
+        let data = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+        let mut file = Vec::new();
+        file.extend_from_slice(b"BM");
+        file.extend_from_slice(&(54 + data.len() as u32).to_le_bytes());
+        file.extend_from_slice(&[0; 4]);
+        file.extend_from_slice(&54u32.to_le_bytes());
+        file.extend_from_slice(&40u32.to_le_bytes());
+        file.extend_from_slice(&w.to_le_bytes());
+        file.extend_from_slice(&h.to_le_bytes());
+        file.extend_from_slice(&1u16.to_le_bytes());
+        file.extend_from_slice(&32u16.to_le_bytes());
+        file.extend_from_slice(&[0; 24]);
+        file.extend_from_slice(data);
+        let _ = std::fs::write(path, file);
     }
 }
