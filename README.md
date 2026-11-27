@@ -1,0 +1,94 @@
+# Pulsar Battery Lite
+
+A battery-only Rust app for the Pulsar X2 CrazyLight on Windows 10/11 (x64).
+It uses Windows HID APIs, a native tray icon, and Windows notification balloons.
+No web view, .NET runtime, HID driver, administrator access, installer, or network
+connection is needed to run it.
+
+## Run
+
+Double-click `pulsar-battery-lite.exe`. The battery percentage appears in the
+notification area beside the clock. It may initially be under the **^** overflow
+arrow; drag it onto the taskbar if desired. Hover for charge status. Click or
+right-click for the native Windows menu:
+
+- **Refresh battery now**: request a new reading.
+- **Test Windows charge reminder**: show a clearly labeled test notification.
+- **Start with Windows**: optional, off by default. This adds this executable to
+  your current user's Windows startup registry key; click again to remove it.
+- **Exit**: stop monitoring and remove the tray icon.
+
+Keep the executable in a permanent location before enabling startup. The source
+folder and Cargo are not needed to run the release executable. The executable
+does not install itself or create desktop shortcuts. Only one monitor runs per
+Windows session.
+
+## Battery and reminders
+
+- Reads every two minutes, with another read after resume or a device change.
+- Normal percentage follows the taskbar light/dark theme. Charging is green;
+  20% or below is orange. Gray means a last-known reading, not a live one.
+- Warns at 20%, and once more at 5% if you have not charged yet. Warnings do not
+  repeat on every poll. Charging or a reading above 25% rearms reminders.
+- Warning state lasts for the running app session. Restarting the app while
+  already low can show the warning again.
+- Sleeping, disconnected, zero/unreachable, invalid, or timed-out replies do not
+  cause a low-battery notification. A '?' means no valid reading yet.
+- Windows notification preferences / Do Not Disturb control whether Windows
+  shows or sounds the reminder. This app does not bypass those settings.
+
+The native Settings device-row battery display is not modified. This is a
+portable app using Windows UI, rather than a Windows Settings extension.
+
+Only battery/identity/reachability queries are implemented. There is no code to
+write DPI, polling rate, firmware, pairing, or other mouse settings. Shared
+receivers are checked for an X2 CrazyLight identity before battery data is used.
+Tested on this PC's `3710:5406` receiver (CID 87 / MID 4). Other X2CL variants in
+the same CID/MID family are recognized but have not been hardware tested here.
+
+## Diagnostics and build
+
+In PowerShell, read once and save the result (the release exe has no console):
+
+```powershell
+Start-Process .\pulsar-battery-lite.exe -ArgumentList '--check --output reading.txt' -Wait
+Get-Content .\reading.txt
+```
+
+Build from this source directory with Rust and a Windows linker:
+
+```powershell
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release
+```
+
+The sole direct dependency is `windows-sys`, providing Windows API declarations;
+`windows-link` is its transitive dependency. Release builds use size optimization,
+LTO, one codegen unit, stripped symbols and abort-on-panic.
+
+Developer UI check (shows one test reminder, records API acceptance and a real
+mouse reading, then exits):
+
+```powershell
+Start-Process .\pulsar-battery-lite.exe -ArgumentList '--smoke-test --output native-ui-check.txt' -Wait
+Get-Content .\native-ui-check.txt
+```
+
+## Remove
+
+If enabled, uncheck **Start with Windows**, choose **Exit**, then delete the
+executable. Nothing else is installed. If the executable was removed first,
+remove the `PulsarBatteryLite` value from
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+
+## References
+
+The battery packet layout was verified with the earlier native PowerShell probe
+on this mouse. Protocol and Windows HID references:
+
+- https://github.com/darthsoup/PulsarBattery
+- https://github.com/ryanlewis/mousebatt
+- https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw
+
+Third-party license notices are included in `THIRD_PARTY_NOTICES.txt`.
