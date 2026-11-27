@@ -24,7 +24,6 @@ pub struct Sample {
 pub struct Estimate {
     pub hours: f64,
     pub rate: f64,
-    pub observed_hours: f64,
 }
 
 pub fn now() -> u64 {
@@ -230,37 +229,7 @@ pub fn estimate(samples: &[Sample], at: u64) -> Option<Estimate> {
     if !hours.is_finite() || rate <= 0.0 || r_squared < 0.6 {
         return None;
     }
-    Some(Estimate {
-        hours,
-        rate,
-        observed_hours: elapsed as f64 / 3600.0,
-    })
-}
-
-/// Millivolts per hour over the latest continuous discharge (up to one hour back).
-/// Voltage keeps moving while the reported percentage sits on one whole number.
-pub fn voltage_trend(samples: &[Sample], at: u64) -> Option<f64> {
-    let last = *samples.last()?;
-    let last_mv = last.millivolts?;
-    if last.charging || at.saturating_sub(last.at) > MAX_GAP || last.at > at {
-        return None;
-    }
-    let mut first = (last.at, last_mv);
-    for pair in samples.windows(2).rev() {
-        let (previous, current) = (pair[0], pair[1]);
-        if previous.charging
-            || current.at <= previous.at
-            || current.at - previous.at > MAX_GAP
-            || last.at - previous.at > 3600
-        {
-            break;
-        }
-        if let Some(mv) = previous.millivolts {
-            first = (previous.at, mv);
-        }
-    }
-    let hours = (last.at - first.0) as f64 / 3600.0;
-    (hours >= 0.25).then(|| (last_mv as f64 - first.1 as f64) / hours)
+    Some(Estimate { hours, rate })
 }
 
 #[cfg(test)]
@@ -315,17 +284,6 @@ mod tests {
             vec![Sample{at:10000,percent:90,charging:false,millivolts:None},
                  Sample{at:10003,percent:85,charging:true,millivolts:None},
                  Sample{at:10004,percent:84,charging:false,millivolts:Some(4012)}]);
-    }
-    #[test]
-    fn voltage_trend_uses_the_last_hour_of_discharge() {
-        let s = series();
-        let end = s.last().unwrap().at;
-        // 2 mV per two-minute reading = -60 mV/h.
-        assert!((voltage_trend(&s, end).unwrap() + 60.0).abs() < 0.1);
-        assert!(voltage_trend(&s[..5], s[4].at).is_none());
-        let mut charging = s.clone();
-        charging.last_mut().unwrap().charging = true;
-        assert!(voltage_trend(&charging, end).is_none());
     }
     #[test]
     fn persistence_round_trip_and_retention() {

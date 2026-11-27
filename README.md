@@ -5,6 +5,8 @@ It uses Windows HID APIs, a native tray icon, and Windows notification balloons.
 No web view, .NET runtime, HID driver, administrator access, installer, or network
 connection is needed to run it.
 
+![Battery window with demo history (--preview-window)](docs/battery-window.png)
+
 ## Run
 
 Double-click `pulsar-battery-lite.exe`. The battery percentage appears in the
@@ -36,14 +38,13 @@ with GDI, with no child controls, browser engine or font download. It uses
 JetBrains Mono when it is installed and otherwise Windows' built-in Consolas.
 
 - Dot-matrix percentage, connection state and the ● meter.
-- **Voltage** to the millivolt, plus its **trend** in mV/h over the last hour of
-  discharge. The mouse reports charge only as a whole percentage, so voltage is
-  the finer measurement: it keeps falling while the percentage sits on one number.
 - Estimated time to empty, drain rate and the time of the last reading.
-- **CHARGE / VOLTAGE** graphs with **24H**, **7D** and **30D** ranges: one bar
-  per character column. Charging bars are yellow; empty columns had no reading.
+- History graph with **24H**, **7D** and **30D** ranges: one bar per character
+  column. Charging bars are yellow; empty columns had no reading.
+- Text appears only when something needs attention (offline reason, history
+  save problem), in the footer.
 - Drag the window by its header row. Click a tab or action, or use the keyboard:
-  **←/→** or **1–3** range, **Tab** or **V** graph, **R**/**F5** refresh,
+  **←/→** or **1–3** range, **R**/**F5** refresh,
   **Esc** hide. Hiding leaves the tray monitor running; choose **Exit** in the
   tray menu to stop it.
 
@@ -55,7 +56,8 @@ battery reading, or a gap over ten minutes starts a new segment. No countdown is
 shown while charging or when a live reading is unavailable.
 
 History begins when this version starts monitoring; earlier battery use is not
-invented. Voltage is recorded from 0.3.0 onwards; older rows have charge only. Readings are stored only on this PC in
+invented. Battery voltage is also recorded (from 0.3.0) for future finer
+estimates, but is not shown. Readings are stored only on this PC in
 `%LOCALAPPDATA%\PulsarBatteryLite\battery.csv`. The in-memory history retains 30
 days, capped at 21,601 samples. A small CSV row (`epoch,percent,charging,millivolts`) is appended per successful reading;
 the file is compacted at startup and daily. This history stays local and is not

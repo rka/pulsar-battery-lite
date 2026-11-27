@@ -35,11 +35,12 @@ const YELLOW_DIM: u32 = 0x3e3200;
 const RED: u32 = 0xfb2c36; // low battery cells
 
 const COLS: i32 = 66;
-const ROWS: i32 = 28;
+const ROWS: i32 = 25;
 const FONT_PX: f64 = 14.0;
 const ROW_PX: f64 = 18.0;
 const RIGHT: i32 = COLS - 1; // exclusive end column of the content area
-const GRAPH_TOP: i32 = 14;
+const GRAPH_TOP: i32 = 12;
+const TABS: i32 = 10;
 const GRAPH_ROWS: i32 = 10;
 const PLOT_COL: i32 = 7;
 const FOOTER: i32 = ROWS - 1;
@@ -64,16 +65,10 @@ pub struct Snapshot {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Metric {
-    Charge,
-    Voltage,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Close,
     Refresh,
     Range(u64),
-    Metric(Metric),
 }
 const RANGES: [(u64, &str, &str); 3] = [
     (24, "24H", "24H AGO"),
@@ -84,7 +79,6 @@ const RANGES: [(u64, &str, &str); 3] = [
 struct State {
     snapshot: Snapshot,
     hours: u64,
-    metric: Metric,
     owner: HWND,
     font: HFONT,
     cw: i32,
@@ -141,7 +135,6 @@ impl Panel {
                     demo: false,
                 },
                 hours: 24,
-                metric: Metric::Charge,
                 owner,
                 font: null_mut(),
                 cw: 8,
@@ -316,7 +309,6 @@ unsafe fn perform(hwnd: HWND, s: &mut State, action: Action) {
             }
         }
         Action::Range(hours) => s.hours = hours,
-        Action::Metric(metric) => s.metric = metric,
     }
     InvalidateRect(hwnd, null(), 0);
 }
@@ -362,10 +354,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 VK_ESCAPE => perform(hwnd, s, Action::Close),
                 VK_LEFT => perform(hwnd, s, Action::Range(step_range(s.hours, -1))),
                 VK_RIGHT => perform(hwnd, s, Action::Range(step_range(s.hours, 1))),
-                VK_TAB | 0x56 /* V */ => {
-                    let next = if s.metric == Metric::Charge { Metric::Voltage } else { Metric::Charge };
-                    perform(hwnd, s, Action::Metric(next));
-                }
                 VK_F5 | 0x52 /* R */ if !ctrl_or_alt => perform(hwnd, s, Action::Refresh),
                 k @ 0x31..=0x33 => perform(hwnd, s, Action::Range(RANGES[(k - 0x31) as usize].0)),
                 _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -750,10 +738,8 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
         ("SYNCING", YELLOW)
     } else if snap.demo {
         ("DEMO DATA", YELLOW)
-    } else if live {
-        ("LIVE", T50)
     } else {
-        ("LAST KNOWN", T40)
+        ("", T40)
     };
     g.text_end(RIGHT, 2, status, status_color);
 
@@ -769,16 +755,6 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
         &format!("{percent:>4}"),
         if live { TEXT } else { T40 },
     );
-    let volts = snap
-        .current
-        .and_then(|b| b.millivolts)
-        .map_or("--".into(), |mv| format!("{:.3} V", mv as f64 / 1000.0));
-    let trend = if live {
-        history::voltage_trend(&snap.samples, at)
-    } else {
-        None
-    }
-    .map_or("--".into(), |mvh| format!("{:+.0} MV/H", mvh));
     let left = if charging {
         "CHARGING".into()
     } else if !live {
@@ -790,8 +766,6 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
     let read = snap.read_at.map_or("--".into(), clock);
     let value_color = if live { TEXT } else { T50 };
     for (i, (label, value)) in [
-        ("VOLTAGE", volts),
-        ("VOLTAGE TREND", trend),
         ("TIME TO EMPTY", left),
         ("DRAIN RATE", rate),
         ("LAST READING", read),
@@ -799,58 +773,38 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
     .iter()
     .enumerate()
     {
-        g.leader(28, RIGHT, 4 + i as i32, label, value, value_color);
+        g.leader(28, RIGHT, 5 + i as i32, label, value, value_color);
     }
 
-    // ── Context line.
-    let (note, note_color) = if snap.demo {
-        ("ILLUSTRATIVE HISTORY / NOT YOUR DATA".to_string(), YELLOW)
+    // Only problems get a line of text; it replaces the footer key hint.
+    let note = if snap.demo {
+        Some(("DEMO DATA / NOT YOUR HISTORY".to_string(), YELLOW))
     } else if let Some(note) = &snap.note {
-        (note.to_uppercase(), YELLOW)
-    } else if !live {
-        (
-            snap.error
-                .as_deref()
-                .map_or("WAITING FOR A LIVE READING".into(), str::to_uppercase),
-            T50,
-        )
-    } else if charging {
-        (
-            "TIME TO EMPTY RETURNS WHEN THE MOUSE IS UNPLUGGED".into(),
-            T50,
-        )
-    } else if let Some(e) = estimate {
-        (
-            format!(
-                "IF THIS DRAIN CONTINUES / FIT OVER {:.1}H OBSERVED",
-                e.observed_hours
-            ),
-            T50,
-        )
+        Some((note.to_uppercase(), YELLOW))
+    } else if !live && !snap.syncing {
+        snap.error.as_deref().map(|e| (e.to_uppercase(), T50))
     } else {
-        (
-            "LEARNING DISCHARGE / NEEDS 30 MIN AND A 5% FALL".into(),
-            T50,
-        )
+        None
     };
-    g.text(1, 10, &fit(&note, RIGHT - 1), note_color);
 
-    // ── Tabs: graph metric on the left, time range on the right.
+    // ── Range tabs.
     let mut tab = |col: i32, label: &str, action: Action, selected: bool| -> i32 {
         let w = label.chars().count() as i32 + 2;
-        let r = g.cell(col, 12, w);
+        let r = g.cell(col, TABS, w);
         let hot = s.hover == Some(action);
         if selected || hot {
             g.frame(r, if selected { TEXT } else { T50 });
         }
-        g.text(col + 1, 12, label, if selected || hot { TEXT } else { T50 });
+        g.text(
+            col + 1,
+            TABS,
+            label,
+            if selected || hot { TEXT } else { T50 },
+        );
         s.hits.push((r, action));
         w
     };
-    let mut col = 1;
-    for (metric, label) in [(Metric::Charge, "CHARGE"), (Metric::Voltage, "VOLTAGE")] {
-        col += tab(col, label, Action::Metric(metric), s.metric == metric) + 2;
-    }
+    g.text(1, TABS, "HISTORY", T75);
     let mut col = RIGHT - RANGES.iter().map(|r| r.1.len() as i32 + 2).sum::<i32>() - 4;
     for (hours, label, _) in RANGES {
         col += tab(col, label, Action::Range(hours), s.hours == hours) + 2;
@@ -869,7 +823,6 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
         },
         TEXT,
     );
-    g.text(1, FOOTER, "[←→] RANGE  [TAB] GRAPH", T50);
     let mut end = client.right - g.line;
     for (label, action) in [
         ("[ESC] HIDE", Action::Close),
@@ -909,6 +862,9 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
         s.hits.push((r, action));
         end = r.left;
     }
+    let (hint, hint_color) = note.unwrap_or(("[←→] RANGE".into(), T50));
+    let room = (end - g.x(1)) / g.cw - 1;
+    g.text(1, FOOTER, &fit(&hint, room), hint_color);
     SelectObject(dc, old_font);
 }
 
@@ -919,33 +875,16 @@ unsafe fn graph(g: &Grid, s: &State, at: u64) {
     let span = s.hours * 3600;
     let start = at.saturating_sub(span);
     let columns = (RIGHT - PLOT_COL) as usize;
-    let voltage = s.metric == Metric::Voltage;
-    let value = |p: &Sample| -> Option<f64> {
-        if voltage {
-            p.millivolts.map(f64::from)
-        } else {
-            Some(p.percent as f64)
-        }
-    };
     let mut buckets: Vec<Option<(f64, bool)>> = vec![None; columns];
     let mut count = 0;
-    let (mut lo, mut hi) = (f64::MAX, f64::MIN);
     for p in snap.samples.iter().filter(|p| p.at >= start && p.at <= at) {
-        let Some(v) = value(p) else { continue };
+        let v = p.percent as f64;
         let i = (((p.at - start) as u128 * columns as u128) / span.max(1) as u128) as usize;
         let slot = &mut buckets[i.min(columns - 1)];
         *slot = Some((v, slot.is_some_and(|b| b.1) || p.charging));
         count += 1;
-        lo = lo.min(v);
-        hi = hi.max(v);
     }
-    let (lo, hi) = if voltage {
-        let lo = (lo / 10.0).floor() * 10.0;
-        let hi = ((hi / 10.0).ceil() * 10.0).max(lo + 50.0);
-        (lo, hi)
-    } else {
-        (0.0, 100.0)
-    };
+    let (lo, hi) = (0.0, 100.0);
     let top = g.y(GRAPH_TOP);
     let bottom = g.y(GRAPH_TOP + GRAPH_ROWS);
     let x0 = g.x(PLOT_COL);
@@ -968,13 +907,7 @@ unsafe fn graph(g: &Grid, s: &State, at: u64) {
             );
             x += 3 * g.line;
         }
-        let label = if count == 0 && voltage {
-            String::new()
-        } else if voltage {
-            format!("{:.3}", (hi - (hi - lo) * i as f64 / 2.0) / 1000.0)
-        } else {
-            format!("{}", 100 - 50 * i)
-        };
+        let label = format!("{}", 100 - 50 * i);
         let col = PLOT_COL - 1 - label.chars().count() as i32;
         g.text_at(g.x(col), y - g.rh / 2, &label, T50);
     }
@@ -1008,17 +941,7 @@ unsafe fn graph(g: &Grid, s: &State, at: u64) {
         );
     }
     if count < 2 {
-        let (title, detail) = if voltage && count == 0 {
-            (
-                "NO VOLTAGE HISTORY YET",
-                "VOLTAGE IS RECORDED FROM V0.3 ONWARDS",
-            )
-        } else {
-            (
-                "COLLECTING BATTERY HISTORY",
-                "KEEP THE MONITOR RUNNING TO SEE YOUR TREND",
-            )
-        };
+        let (title, detail) = ("COLLECTING HISTORY", "KEEP THE MONITOR RUNNING");
         for (row, text, rgb) in [(GRAPH_TOP + 4, title, TEXT), (GRAPH_TOP + 5, detail, T50)] {
             let w = text.chars().count() as i32;
             let col = PLOT_COL + (RIGHT - PLOT_COL - w) / 2;
@@ -1029,43 +952,6 @@ unsafe fn graph(g: &Grid, s: &State, at: u64) {
     let ago = RANGES.iter().find(|r| r.0 == s.hours).map_or("", |r| r.2);
     g.text(PLOT_COL, GRAPH_TOP + GRAPH_ROWS, ago, T50);
     g.text_end(RIGHT, GRAPH_TOP + GRAPH_ROWS, "NOW", T50);
-    // Legend.
-    let row = GRAPH_TOP + GRAPH_ROWS + 2;
-    let mut col = PLOT_COL;
-    for (cap, body, label) in [(TEXT, T20, "DISCHARGE"), (YELLOW, YELLOW_DIM, "CHARGING")] {
-        let r = g.cell(col, row, 1);
-        let mid = (r.top + r.bottom) / 2;
-        g.fill(
-            RECT {
-                top: mid - 2 * g.line,
-                bottom: mid + 3 * g.line,
-                right: r.right - g.line,
-                ..r
-            },
-            body,
-        );
-        g.fill(
-            RECT {
-                top: mid - 2 * g.line,
-                bottom: mid,
-                right: r.right - g.line,
-                ..r
-            },
-            cap,
-        );
-        g.text(col + 2, row, label, T50);
-        col += label.len() as i32 + 5;
-    }
-    g.text_end(
-        RIGHT,
-        row,
-        if voltage {
-            "1 MV RESOLUTION"
-        } else {
-            "MOUSE REPORTS WHOLE %"
-        },
-        T40,
-    );
 }
 
 pub fn demo() -> Snapshot {

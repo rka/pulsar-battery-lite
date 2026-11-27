@@ -68,13 +68,9 @@ impl App {
     fn status(&self) -> String {
         match self.last {
             Some(b) if !self.stale => format!(
-                "X2CL: {}% - {}{}",
+                "X2CL: {}% - {}",
                 b.percent,
-                if b.charging { "charging" } else { "on battery" },
-                b.millivolts.map_or(String::new(), |mv| format!(
-                    " - {:.3} V",
-                    mv as f64 / 1000.0
-                ))
+                if b.charging { "charging" } else { "on battery" }
             ),
             Some(b) => format!(
                 "X2CL: last known {}% ({} min ago); unavailable",

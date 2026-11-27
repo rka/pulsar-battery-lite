@@ -1,5 +1,12 @@
 # Changes
 
+## 0.3.1
+
+- Simplify the battery window: remove the voltage rows, voltage graph, legend and
+  explanatory lines. Time to empty, drain rate and last reading remain; text
+  appears only for problems, in the footer. Voltage is no longer in the tooltip
+  but is still recorded in history.
+
 ## 0.3.0
 
 - Redesign the battery window in WALLHACK Terminal's monochrome design language:
