@@ -1,5 +1,11 @@
 # Changes
 
+## 0.9.0
+
+- Notify once per charge when the mouse is fully charged and can be unplugged.
+- Show a warning icon only on low battery and failed updates, not on every
+  notification.
+
 ## 0.8.0
 
 - The time to full is now a live countdown and includes the time to unplug, such

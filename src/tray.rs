@@ -150,10 +150,10 @@ impl App {
             }
         }
     }
-    fn notify(&self, title: &str, text: &str) -> bool {
+    fn notify(&self, icon: NOTIFY_ICON_INFOTIP_FLAGS, title: &str, text: &str) -> bool {
         let mut n = self.data();
         n.uFlags = NIF_INFO;
-        n.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
+        n.dwInfoFlags = icon | NIIF_RESPECT_QUIET_TIME;
         fill(&mut n.szInfoTitle, title);
         fill(&mut n.szInfo, text);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) != 0 }
@@ -188,16 +188,27 @@ impl App {
                     self.stale = false;
                     self.error.clear();
                     if let Some(notice) = self.reminders.observe(Some(b)) {
-                        self.notify(
-                            if notice == Notice::Critical {
-                                "Mouse battery critical"
-                            } else {
-                                "Time to charge your mouse"
-                            },
-                            &format!(
-                                "Your Pulsar {} is at {}%. Connect its USB cable to charge.",
-                                b.model, b.percent
+                        let (icon, title, advice) = match notice {
+                            Notice::Critical => (
+                                NIIF_WARNING,
+                                "Mouse battery critical",
+                                "Connect its USB cable to charge.",
                             ),
+                            Notice::Low => (
+                                NIIF_WARNING,
+                                "Time to charge your mouse",
+                                "Connect its USB cable to charge.",
+                            ),
+                            Notice::Full => (
+                                NIIF_INFO,
+                                "Mouse fully charged",
+                                "You can unplug the USB cable.",
+                            ),
+                        };
+                        self.notify(
+                            icon,
+                            title,
+                            &format!("Your Pulsar {} is at {}%. {advice}", b.model, b.percent),
                         );
                     }
                 }
@@ -210,7 +221,7 @@ impl App {
             self.update(false);
             self.sync_panel();
             if let Some(output) = self.smoke_output.take() {
-                let notification = self.notify("Pulsar Battery Lite - test",
+                let notification = self.notify(NIIF_INFO, "Pulsar Battery Lite - test",
                     "Native Windows charge reminder test. Your real battery level has not triggered this notification.");
                 let report = format!(
                     "{}\nLive reading: {}\nTray API accepted: {}\nNotification API accepted: {}\n",
@@ -273,12 +284,14 @@ impl App {
                         Some(_) if install => self.install_update(),
                         Some(r) if new || asked => {
                             self.notify(
+                                NIIF_INFO,
                                 &format!("Pulsar Battery Lite {} is available", r.version),
                                 "Right-click the tray icon and choose Update to install it.",
                             );
                         }
                         None if asked => {
                             self.notify(
+                                NIIF_INFO,
                                 "Pulsar Battery Lite is up to date",
                                 &format!("You have version {}.", update::CURRENT),
                             );
@@ -290,7 +303,7 @@ impl App {
                     self.updates.install = false;
                     // Background checks retry quietly.
                     if asked {
-                        self.notify("Could not check for updates", &e);
+                        self.notify(NIIF_WARNING, "Could not check for updates", &e);
                     }
                 }
                 UpdateEvent::Downloaded(result) => {
@@ -309,7 +322,7 @@ impl App {
                             return;
                         }
                         Err(e) => {
-                            self.notify("Update not installed", &e);
+                            self.notify(NIIF_WARNING, "Update not installed", &e);
                         }
                     }
                 }
@@ -439,8 +452,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                     REFRESH => (*ptr).poll(),
                     TEST => {
-                        (*ptr).notify("Mouse charge reminder (test)",
-                        "This is a test. Real reminders appear at 20% and 5%, once per charge cycle.");
+                        (*ptr).notify(NIIF_INFO, "Mouse charge reminder (test)",
+                        "This is a test. Real reminders appear at 20%, at 5% and when fully charged.");
                     }
                     STARTUP => {
                         if let Err(e) = set_startup(!startup_enabled()) {
@@ -629,6 +642,7 @@ pub fn run(options: Options) -> Result<(), String> {
         update::report_started();
         if update_failed {
             app.notify(
+                NIIF_WARNING,
                 "Update undone",
                 &format!(
                     "The new version did not start, so {} was restored.",

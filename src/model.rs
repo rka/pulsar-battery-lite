@@ -10,6 +10,7 @@ pub struct Battery {
 pub enum Notice {
     Low,
     Critical,
+    Full,
 }
 
 // Remember warnings across sleep/disconnect. Reset only on charging or recovery.
@@ -17,12 +18,29 @@ pub enum Notice {
 pub struct Reminders {
     low: bool,
     critical: bool,
+    /// Seen charging below 100%, so reaching 100% is news.
+    filling: bool,
+    /// Already announced; the gauge may dip and return while on the cable.
+    full: bool,
 }
 
 impl Reminders {
     pub fn observe(&mut self, reading: Option<Battery>) -> Option<Notice> {
         let b = reading?;
-        if b.charging || b.percent > 25 {
+        if b.charging {
+            self.low = false;
+            self.critical = false;
+            if b.percent < 100 {
+                self.filling = true;
+            } else if self.filling && !self.full {
+                self.full = true;
+                return Some(Notice::Full);
+            }
+            return None;
+        }
+        self.filling = false;
+        self.full = false;
+        if b.percent > 25 {
             self.low = false;
             self.critical = false;
             return None;
@@ -302,6 +320,25 @@ mod tests {
         assert_eq!(r.observe(Some(sample(20, false))), Some(Notice::Low));
         r.observe(Some(sample(26, false)));
         assert_eq!(r.observe(Some(sample(20, false))), Some(Notice::Low));
+    }
+    #[test]
+    fn full_is_announced_once_per_charge() {
+        let mut r = Reminders::default();
+        // Plugged in, or app started, when already full: nothing to say.
+        assert_eq!(r.observe(Some(sample(100, true))), None);
+        assert_eq!(r.observe(Some(sample(95, false))), None);
+        assert_eq!(r.observe(Some(sample(95, true))), None);
+        assert_eq!(r.observe(None), None); // quiet while charging
+        assert_eq!(r.observe(Some(sample(100, true))), Some(Notice::Full));
+        assert_eq!(r.observe(Some(sample(100, true))), None);
+        assert_eq!(r.observe(Some(sample(95, true))), None);
+        assert_eq!(r.observe(Some(sample(100, true))), None);
+        // Unplugged early, then full on battery: not a finished charge.
+        r.observe(Some(sample(95, false)));
+        r.observe(Some(sample(95, true)));
+        assert_eq!(r.observe(Some(sample(100, false))), None);
+        r.observe(Some(sample(95, true)));
+        assert_eq!(r.observe(Some(sample(100, true))), Some(Notice::Full));
     }
     #[test]
     #[should_panic]

@@ -21,7 +21,7 @@ charging, orange means 20% or below, and grey means the last known value.
   Estimates are learned from your own history and read **LEARNING** until about a
   quarter of a charge has been recorded.
 - **Right-click** for refresh, updates, **Start with Windows** and **Exit**.
-- Reminders appear at 20% and 5%.
+- Reminders appear at 20% and 5%, and when the mouse is fully charged.
 
 History is saved locally in `%LOCALAPPDATA%\PulsarBatteryLite\battery.csv`
 (30 days). The app only reads from the mouse; it never changes its settings.
