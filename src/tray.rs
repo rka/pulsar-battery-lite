@@ -100,7 +100,11 @@ impl App {
                 "{}: {}% - {}",
                 b.model,
                 b.percent,
-                if b.charging { "charging" } else { "on battery" }
+                if b.charging {
+                    panel::charging_status(&self.history.samples, history::now())
+                } else {
+                    "on battery".into()
+                }
             ),
             Some(b) => format!(
                 "{}: last known {}% ({} min ago); unavailable",

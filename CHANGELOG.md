@@ -1,5 +1,11 @@
 # Changes
 
+## 0.8.0
+
+- The time to full is now a live countdown and includes the time to unplug, such
+  as "~21M, UNTIL 15:40".
+- Hover over the tray icon while charging to see it without opening the window.
+
 ## 0.7.0
 
 - Show the time to full while charging, learned from your earlier charges. It

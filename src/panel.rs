@@ -52,6 +52,9 @@ const FACES: [&str; 4] = [
 ];
 pub const REFRESH_MESSAGE: u32 = WM_APP + 10;
 const WM_MOUSELEAVE: u32 = 0x02a3;
+/// Keeps the charging countdown moving between battery readings.
+const COUNTDOWN: usize = 1;
+const COUNTDOWN_MS: u32 = 10_000;
 
 pub struct Snapshot {
     pub current: Option<Battery>,
@@ -405,6 +408,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return 0;
         }
+        WM_SHOWWINDOW => {
+            if wp != 0 {
+                SetTimer(hwnd, COUNTDOWN, COUNTDOWN_MS, None);
+            } else {
+                KillTimer(hwnd, COUNTDOWN);
+            }
+        }
+        WM_TIMER if wp == COUNTDOWN => {
+            if s.snapshot.current.is_some_and(|b| b.charging) {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return 0;
+        }
         WM_ERASEBKGND => return 1,
         WM_DPICHANGED => {
             let rect = &*(lp as *const RECT);
@@ -623,13 +639,30 @@ fn duration(hours: f64) -> String {
     }
 }
 
-fn until_full(hours: f64) -> String {
+/// Time left on the cable and the local time to unplug. There is no time once full
+/// or nearly so, where it would only trail the clock.
+fn until_full(hours: f64, at: u64) -> (String, Option<String>) {
     let minutes = (hours * 60.0).round() as u64;
-    match minutes {
-        _ if hours == 0.0 => "FULL".into(),
-        0..=4 => "<5M".into(),
+    let left = match minutes {
+        _ if hours == 0.0 => return ("FULL".into(), None),
+        0..=4 => return ("<5M".into(), None),
         5..=59 => format!("~{minutes}M"),
         _ => duration(hours),
+    };
+    let mut end = clock(at + (hours * 3600.0) as u64);
+    end.truncate(5); // HH:MM
+    (left, Some(end))
+}
+
+/// The same countdown worded for the tray tooltip.
+pub fn charging_status(samples: &[Sample], at: u64) -> String {
+    let Some(hours) = history::time_to_full(samples, at) else {
+        return "charging".into();
+    };
+    match until_full(hours, at) {
+        _ if hours == 0.0 => "fully charged".into(),
+        (left, None) => format!("charging, {} to full", left.to_lowercase()),
+        (left, Some(end)) => format!("charging, {} to full ({end})", left.to_lowercase()),
     }
 }
 
@@ -687,7 +720,9 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
     s.hits.clear();
     let snap = &s.snapshot;
     let at = if snap.demo {
-        snap.samples.last().map_or(history::now(), |s| s.at)
+        // Demo data ends when the window opened; estimates need a fresh reading.
+        let last = snap.samples.last().map_or(0, |s| s.at);
+        history::now().min(last + history::MAX_GAP)
     } else {
         history::now()
     };
@@ -779,7 +814,11 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
         if live { TEXT } else { T40 },
     );
     let left = if charging {
-        history::time_to_full(&snap.samples, at).map_or("LEARNING".into(), until_full)
+        match history::time_to_full(&snap.samples, at).map(|h| until_full(h, at)) {
+            None => "LEARNING".into(),
+            Some((left, None)) => left,
+            Some((left, Some(end))) => format!("{left}, UNTIL {end}"),
+        }
     } else if !live {
         "--".into()
     } else {
@@ -1042,6 +1081,8 @@ pub fn demo(charging: bool) -> Snapshot {
         // Stop most of the way through the charge.
         samples.truncate(samples.iter().rposition(|s| s.charging).unwrap() - 10);
     }
+    let shift = at - samples.last().unwrap().at;
+    samples.iter_mut().for_each(|s| s.at += shift);
     let last = *samples.last().unwrap();
     Snapshot {
         current: Some(Battery {
@@ -1072,4 +1113,27 @@ pub fn preview(charging: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn countdown_text() {
+        let at = 1_800_000_000;
+        assert_eq!(until_full(0.0, at), ("FULL".into(), None));
+        assert_eq!(until_full(0.05, at), ("<5M".into(), None));
+        let end = clock(at + 95 * 60)[..5].to_string();
+        assert_eq!(until_full(95.0 / 60.0, at), ("~1H 35M".into(), Some(end)));
+    }
+    #[test]
+    fn tooltip_follows_the_charge() {
+        let demo = demo(true).samples;
+        let last = demo.last().unwrap().at;
+        let text = charging_status(&demo, last);
+        assert!(text.starts_with("charging, ~21m to full ("), "{text}");
+        // The countdown moves between readings.
+        assert_ne!(charging_status(&demo, last + 60), text);
+        assert_eq!(charging_status(&demo[demo.len() - 5..], last), "charging");
+    }
 }

@@ -13,6 +13,8 @@ run it. It is not code-signed, so Windows SmartScreen may ask for confirmation.
 The percentage appears in the tray (check the **^** overflow). Green means
 charging, orange means 20% or below, and grey means the last known value.
 
+- **Hover** over the tray icon while charging to see how much longer to keep the
+  cable connected.
 - **Double-click** the tray icon to open the battery window with the estimated
   time to empty (or to full while charging) and 24H / 7D / 30D history. Keys: **←/→** range, **R** refresh,
   **Esc** hide.
