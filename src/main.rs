@@ -4,6 +4,7 @@ mod history;
 mod model;
 mod panel;
 mod tray;
+mod update;
 
 fn main() {
     unsafe {
@@ -54,7 +55,7 @@ fn main() {
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        show_error("Pulsar Battery Lite\n\nDouble-click the tray percentage for battery history.\n--open: show the battery window immediately\n--check: read once\n--check --output FILE: save a diagnostic reading\n--preview-window: illustrative UI demo (no history saved)\n\nRight-click the tray icon for reminders, startup and Exit.");
+        show_error("Pulsar Battery Lite\n\nDouble-click the tray percentage for battery history.\n--open: show the battery window immediately\n--update: install the latest version now\n--check: read once\n--check --output FILE: save a diagnostic reading\n--preview-window: illustrative UI demo (no history saved)\n\nRight-click the tray icon for reminders, startup and Exit.");
         return;
     }
     let smoke_output = if args.iter().any(|a| a == "--smoke-test") {
@@ -65,7 +66,13 @@ fn main() {
     } else {
         None
     };
-    if let Err(e) = tray::run(smoke_output, args.iter().any(|a| a == "--open")) {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    if let Err(e) = tray::run(tray::Options {
+        smoke_output,
+        open: has("--open"),
+        update: has("--update"),
+        update_failed: has("--update-failed"),
+    }) {
         show_error(&e);
     }
 }

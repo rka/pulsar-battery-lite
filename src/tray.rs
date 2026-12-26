@@ -3,6 +3,7 @@ use crate::{
     history::{self, History},
     model::{Battery, Notice, Reminders},
     panel::{self, Panel, Snapshot},
+    update::{self, Release},
 };
 use std::{
     mem::{size_of, zeroed},
@@ -19,12 +20,20 @@ use windows_sys::Win32::{
 
 const CALLBACK: u32 = WM_APP + 1;
 const READING: u32 = WM_APP + 2;
+const UPDATE: u32 = WM_APP + 3;
+/// Posted by a second launch with `--update`.
+const UPDATE_NOW: u32 = WM_APP + 4;
 const POLL: usize = 1;
+const UPDATE_TIMER: usize = 4;
+const UPDATE_FIRST_MS: u32 = 30_000; // let the network come up after sign-in
+const UPDATE_RETRY_MS: u32 = 3_600_000;
+const UPDATE_EVERY_S: u64 = 86_400;
 const REFRESH: u32 = 100;
 const TEST: u32 = 101;
 const STARTUP: u32 = 102;
 const EXIT: u32 = 103;
 const OPEN: u32 = 104;
+const UPDATES: u32 = 105;
 const STARTUP_VALUE: &str = "PulsarBatteryLite";
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -36,6 +45,23 @@ fn fill<const N: usize>(dst: &mut [u16; N], s: &str) {
     for (d, c) in dst.iter_mut().take(N - 1).zip(s.encode_utf16()) {
         *d = c;
     }
+}
+
+enum UpdateEvent {
+    /// What was found, and whether the user asked.
+    Checked(Result<Option<Release>, String>, bool),
+    Downloaded(Result<(), String>),
+}
+
+#[derive(Default)]
+struct Updates {
+    available: Option<Release>,
+    busy: bool,
+    checked_at: u64,
+    /// Install as soon as the check that is running finds something.
+    install: bool,
+    /// Set once the new exe is in place: start it after this process lets go.
+    relaunch: Option<std::path::PathBuf>,
 }
 
 struct App {
@@ -55,6 +81,9 @@ struct App {
     icon_registered: bool,
     history: History,
     panel: Panel,
+    updates: Updates,
+    update_tx: mpsc::Sender<UpdateEvent>,
+    update_rx: mpsc::Receiver<UpdateEvent>,
 }
 
 impl App {
@@ -195,6 +224,101 @@ impl App {
             }
         }
     }
+    fn in_background(&mut self, work: impl FnOnce() -> UpdateEvent + Send + 'static) {
+        self.updates.busy = true;
+        let tx = self.update_tx.clone();
+        let hwnd = self.hwnd as usize;
+        std::thread::spawn(move || {
+            if tx.send(work()).is_ok() {
+                unsafe {
+                    PostMessageW(hwnd as HWND, UPDATE, 0, 0);
+                }
+            }
+        });
+    }
+    fn check_for_updates(&mut self, asked: bool) {
+        if !self.updates.busy {
+            self.in_background(move || UpdateEvent::Checked(update::check(), asked));
+        }
+    }
+    fn install_update(&mut self) {
+        if self.updates.busy {
+            return;
+        }
+        let Some(release) = self.updates.available.clone() else {
+            return;
+        };
+        self.in_background(move || {
+            UpdateEvent::Downloaded(
+                std::env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|exe| update::download(&release, &exe)),
+            )
+        });
+    }
+    fn receive_update(&mut self) {
+        while let Ok(event) = self.update_rx.try_recv() {
+            self.updates.busy = false;
+            match event {
+                UpdateEvent::Checked(Ok(found), asked) => {
+                    self.updates.checked_at = history::now();
+                    let new = found.is_some() && found != self.updates.available;
+                    self.updates.available = found;
+                    let install = std::mem::take(&mut self.updates.install);
+                    match &self.updates.available {
+                        Some(_) if install => self.install_update(),
+                        Some(r) if new || asked => {
+                            self.notify(
+                                &format!("Pulsar Battery Lite {} is available", r.version),
+                                "Right-click the tray icon and choose Update to install it.",
+                            );
+                        }
+                        None if asked => {
+                            self.notify(
+                                "Pulsar Battery Lite is up to date",
+                                &format!("You have version {}.", update::CURRENT),
+                            );
+                        }
+                        _ => (),
+                    }
+                }
+                UpdateEvent::Checked(Err(e), asked) => {
+                    self.updates.install = false;
+                    // Background checks retry quietly.
+                    if asked {
+                        self.notify("Could not check for updates", &e);
+                    }
+                }
+                UpdateEvent::Downloaded(result) => {
+                    self.updates.install = false;
+                    let result = result.and_then(|()| {
+                        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                        update::swap(&exe).map_err(|e| e.to_string())?;
+                        Ok(exe)
+                    });
+                    match result {
+                        Ok(exe) => {
+                            self.updates.relaunch = Some(exe);
+                            unsafe {
+                                DestroyWindow(self.hwnd);
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            self.notify("Update not installed", &e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn update_label(&self) -> String {
+        match &self.updates.available {
+            Some(r) if self.updates.busy => format!("Updating to {}...", r.version),
+            Some(r) => format!("Update to {}", r.version),
+            None => "Check for updates".into(),
+        }
+    }
     fn sync_panel(&self) {
         self.panel.set(Snapshot {
             current: self.last,
@@ -207,7 +331,7 @@ impl App {
             demo: false,
         });
     }
-    fn menu(hwnd: HWND, status_text: &str) -> u32 {
+    fn menu(hwnd: HWND, status_text: &str, update_text: &str, update_busy: bool) -> u32 {
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
@@ -244,6 +368,12 @@ impl App {
                     },
                 STARTUP as usize,
                 wide("Start with Windows").as_ptr(),
+            );
+            AppendMenuW(
+                menu,
+                MF_STRING | if update_busy { MF_GRAYED } else { 0 },
+                UPDATES as usize,
+                wide(update_text).as_ptr(),
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, EXIT as usize, wide("Exit").as_ptr());
@@ -296,7 +426,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             if event == WM_CONTEXTMENU {
                 let status = (*ptr).status();
-                let command = App::menu(hwnd, &status);
+                let label = (*ptr).update_label();
+                let command = App::menu(hwnd, &status, &label, (*ptr).updates.busy);
                 match command {
                     OPEN => {
                         (*ptr).panel.show();
@@ -312,6 +443,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                             crate::show_error(&e);
                         }
                     }
+                    UPDATES if (*ptr).updates.available.is_some() => (*ptr).install_update(),
+                    UPDATES => (*ptr).check_for_updates(true),
                     EXIT => {
                         DestroyWindow(hwnd);
                     }
@@ -351,6 +484,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 app.poll();
                 return 0;
             }
+            UPDATE => {
+                app.receive_update();
+                return 0;
+            }
+            UPDATE_NOW => {
+                app.updates.install = true;
+                app.check_for_updates(true);
+                return 0;
+            }
+            WM_TIMER if wp == UPDATE_TIMER => {
+                // An hourly tick rather than a daily one: failed checks retry soon
+                // and sleep cannot postpone the next check for long.
+                SetTimer(hwnd, UPDATE_TIMER, UPDATE_RETRY_MS, None);
+                if history::now().saturating_sub(app.updates.checked_at) >= UPDATE_EVERY_S {
+                    app.check_for_updates(false);
+                }
+                return 0;
+            }
             WM_TIMER if wp == 3 => {
                 DestroyWindow(hwnd);
                 return 0;
@@ -361,14 +512,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-pub fn run(smoke_output: Option<std::path::PathBuf>, open: bool) -> Result<(), String> {
+pub struct Options {
+    pub smoke_output: Option<std::path::PathBuf>,
+    pub open: bool,
+    /// Check for an update and install it.
+    pub update: bool,
+    /// This version was restored because its update did not start.
+    pub update_failed: bool,
+}
+
+pub fn run(options: Options) -> Result<(), String> {
+    let Options {
+        smoke_output,
+        open,
+        update,
+        update_failed,
+    } = options;
     unsafe {
         let mutex = CreateMutexW(null(), 0, wide("Local\\PulsarBatteryLite-rka").as_ptr());
         if mutex.is_null() {
             return Err("Cannot create application lock".into());
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if open {
+            if open || update {
                 let existing = FindWindowW(wide("PulsarBatteryLiteWindow").as_ptr(), null());
                 if !existing.is_null() {
                     // This process was just launched by the user, so it may hand
@@ -376,7 +542,12 @@ pub fn run(smoke_output: Option<std::path::PathBuf>, open: bool) -> Result<(), S
                     let mut pid = 0;
                     GetWindowThreadProcessId(existing, &mut pid);
                     AllowSetForegroundWindow(pid);
-                    PostMessageW(existing, CALLBACK, 0, WM_LBUTTONDBLCLK as isize);
+                    if open {
+                        PostMessageW(existing, CALLBACK, 0, WM_LBUTTONDBLCLK as isize);
+                    }
+                    if update {
+                        PostMessageW(existing, UPDATE_NOW, 0, 0);
+                    }
                 }
             }
             CloseHandle(mutex);
@@ -411,6 +582,8 @@ pub fn run(smoke_output: Option<std::path::PathBuf>, open: bool) -> Result<(), S
             return Err("Cannot create tray window".into());
         }
         let (tx, rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let testing = smoke_output.is_some();
         let panel = match Panel::new(hwnd) {
             Ok(p) => p,
             Err(e) => {
@@ -436,6 +609,9 @@ pub fn run(smoke_output: Option<std::path::PathBuf>, open: bool) -> Result<(), S
             icon_registered: false,
             history: History::load(),
             panel,
+            updates: Updates::default(),
+            update_tx,
+            update_rx,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *app as *mut App) as isize);
         app.update(true);
@@ -446,12 +622,28 @@ pub fn run(smoke_output: Option<std::path::PathBuf>, open: bool) -> Result<(), S
             CloseHandle(mutex);
             return Err("Windows could not add the tray icon".into());
         }
+        update::report_started();
+        if update_failed {
+            app.notify(
+                "Update undone",
+                &format!(
+                    "The new version did not start, so {} was restored.",
+                    update::CURRENT
+                ),
+            );
+        }
         app.poll();
         app.sync_panel();
         if open {
             app.panel.show();
         }
         SetTimer(hwnd, POLL, 120_000, None);
+        if update {
+            PostMessageW(hwnd, UPDATE_NOW, 0, 0);
+        }
+        if !testing {
+            SetTimer(hwnd, UPDATE_TIMER, UPDATE_FIRST_MS, None);
+        }
         let mut message: MSG = zeroed();
         let result = loop {
             let r = GetMessageW(&mut message, null_mut(), 0, 0);
@@ -464,8 +656,13 @@ pub fn run(smoke_output: Option<std::path::PathBuf>, open: bool) -> Result<(), S
         KillTimer(hwnd, POLL);
         KillTimer(hwnd, 2);
         KillTimer(hwnd, 3);
+        KillTimer(hwnd, UPDATE_TIMER);
+        let relaunch = app.updates.relaunch.take();
         drop(app);
         CloseHandle(mutex);
+        if let Some(exe) = relaunch {
+            return update::relaunch(&exe);
+        }
         if result < 0 {
             Err("Windows message loop failed".into())
         } else {

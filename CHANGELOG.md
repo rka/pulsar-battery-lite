@@ -1,5 +1,14 @@
 # Changes
 
+## 0.6.0
+
+- One-click updates: the app checks this project's GitHub releases once a day and
+  offers **Update to ...** in the tray menu. Nothing is installed until you
+  choose it. Downloads are checked against the release's SHA-256, and the previous
+  version is restored if the new one does not start.
+- `--update` installs the latest version from the command line.
+- Released under the MIT license.
+
 ## 0.5.0
 
 - Fix the drain rate and time to empty, which almost never appeared and were far

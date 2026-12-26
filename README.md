@@ -7,20 +7,31 @@ wireless mouse. One portable exe, no installer, driver or runtime.
 
 ## Use
 
-Run `pulsar-battery-lite.exe`. The percentage appears in the tray (check the **^**
-overflow). Green means charging, orange means 20% or below, and grey means the
-last known value.
+Download `pulsar-battery-lite.exe` from the
+[latest release](https://github.com/rka/pulsar-battery-lite/releases/latest) and
+run it. It is not code-signed, so Windows SmartScreen may ask for confirmation.
+The percentage appears in the tray (check the **^** overflow). Green means
+charging, orange means 20% or below, and grey means the last known value.
 
 - **Double-click** the tray icon to open the battery window with the estimated
   time to empty and 24H / 7D / 30D history. Keys: **←/→** range, **R** refresh,
   **Esc** hide.
   Estimates are learned from your own history and read **LEARNING** until about a
   quarter of a charge has been recorded.
-- **Right-click** for refresh, **Start with Windows** and **Exit**.
+- **Right-click** for refresh, updates, **Start with Windows** and **Exit**.
 - Reminders appear at 20% and 5%.
 
 History is saved locally in `%LOCALAPPDATA%\PulsarBatteryLite\battery.csv`
 (30 days). The app only reads from the mouse; it never changes its settings.
+
+## Updates
+
+The app checks this project's GitHub releases shortly after it starts and once a
+day. When there is a new version you get a notification and an **Update to ...**
+item in the tray menu; nothing is installed until you choose it. The previous exe
+is kept beside the new one as `*.old.exe` and restored if the new one does not start.
+The check is a plain download that contains no data about you or your mouse. It is
+the only time the app uses the network.
 
 ## Supported mice
 
@@ -47,6 +58,9 @@ cargo build --release
 
 `--check` reads the battery once, and `--preview-window` shows the window with demo data.
 
+To release, update the version in `Cargo.toml` and `CHANGELOG.md`, then push a
+matching tag such as `v0.6.0`; GitHub Actions tests, builds and publishes it.
+
 ## Remove
 
 Uncheck **Start with Windows**, choose **Exit**, then delete the exe and
@@ -54,4 +68,4 @@ Uncheck **Start with Windows**, choose **Exit**, then delete the exe and
 
 Protocol reference: [darthsoup/PulsarBattery](https://github.com/darthsoup/PulsarBattery).
 Visual style inspired by [WALLHACK Terminal](https://terminal.wallhack.com/).
-Third-party notices: `THIRD_PARTY_NOTICES.txt`.
+MIT licensed. Third-party notices: `THIRD_PARTY_NOTICES.txt`.
