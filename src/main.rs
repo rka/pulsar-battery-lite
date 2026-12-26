@@ -14,7 +14,7 @@ fn main() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--preview-window") {
-        if let Err(e) = panel::preview() {
+        if let Err(e) = panel::preview(args.iter().any(|a| a == "--charging")) {
             show_error(&e);
         }
         return;

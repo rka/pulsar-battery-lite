@@ -623,6 +623,16 @@ fn duration(hours: f64) -> String {
     }
 }
 
+fn until_full(hours: f64) -> String {
+    let minutes = (hours * 60.0).round() as u64;
+    match minutes {
+        _ if hours == 0.0 => "FULL".into(),
+        0..=4 => "<5M".into(),
+        5..=59 => format!("~{minutes}M"),
+        _ => duration(hours),
+    }
+}
+
 /// Hours of use stay in hours: a "day" of use is ambiguous.
 fn duration_in_use(hours: f64) -> String {
     if hours >= 10.0 {
@@ -769,7 +779,7 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
         if live { TEXT } else { T40 },
     );
     let left = if charging {
-        "CHARGING".into()
+        history::time_to_full(&snap.samples, at).map_or("LEARNING".into(), until_full)
     } else if !live {
         "--".into()
     } else {
@@ -784,7 +794,14 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
     let read = snap.read_at.map_or("--".into(), clock);
     let value_color = if live { TEXT } else { T50 };
     for (i, (label, value)) in [
-        ("TIME TO EMPTY", left),
+        (
+            if charging {
+                "TIME TO FULL"
+            } else {
+                "TIME TO EMPTY"
+            },
+            left,
+        ),
         ("USE LEFT", in_use),
         ("DRAIN IN USE", rate),
         ("LAST READING", read),
@@ -988,7 +1005,7 @@ fn header_name(model: &str) -> String {
     }
 }
 
-pub fn demo() -> Snapshot {
+pub fn demo(charging: bool) -> Snapshot {
     let at = history::now();
     let mut samples = Vec::new();
     let mut push = |t: u64, percent: f64, charging: bool| {
@@ -1021,11 +1038,15 @@ pub fn demo() -> Snapshot {
     for i in 0..=350u64 {
         push(TODAY + 46800 + i * 112, 100.0 - i as f64 * 0.045, false);
     }
+    if charging {
+        // Stop most of the way through the charge.
+        samples.truncate(samples.iter().rposition(|s| s.charging).unwrap() - 10);
+    }
     let last = *samples.last().unwrap();
     Snapshot {
         current: Some(Battery {
             percent: last.percent,
-            charging: false,
+            charging: last.charging,
             millivolts: last.millivolts,
             model: "X2 CrazyLight",
         }),
@@ -1039,9 +1060,9 @@ pub fn demo() -> Snapshot {
     }
 }
 
-pub fn preview() -> Result<(), String> {
+pub fn preview(charging: bool) -> Result<(), String> {
     let panel = Panel::new(null_mut())?;
-    panel.set(demo());
+    panel.set(demo(charging));
     panel.show();
     unsafe {
         let mut message: MSG = zeroed();

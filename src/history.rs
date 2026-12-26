@@ -20,7 +20,7 @@ pub struct Sample {
     pub millivolts: Option<u16>,
 }
 
-/// Discharge points (percent) that must have been observed before estimating.
+/// Percentage points that must have been observed before estimating.
 const MIN_LEARNED: usize = 25;
 /// Larger rises without a charging sample mean the mouse was charged unseen.
 const GAUGE_NOISE: u8 = 5;
@@ -190,6 +190,51 @@ pub fn parse(contents: &str, at: u64) -> Vec<Sample> {
     result
 }
 
+/// Average hours spent on each percentage point, in one direction.
+struct Curve {
+    hours: [f64; 101],
+    visits: [u32; 101],
+    /// Smallest change seen, i.e. the gauge's resolution.
+    step: u8,
+}
+
+impl Curve {
+    fn new() -> Self {
+        Self {
+            hours: [0.0; 101],
+            visits: [0; 101],
+            step: 100,
+        }
+    }
+    /// Spreads the time spent on one reported level over the points it covers.
+    fn add(&mut self, points: std::ops::RangeInclusive<u8>, hours: f64) {
+        let count = points.clone().count() as f64;
+        for i in points {
+            self.hours[i as usize] += hours / count;
+            self.visits[i as usize] += 1;
+        }
+    }
+    /// Total hours for the given points, or None while learning.
+    fn total(&self, points: std::ops::RangeInclusive<u8>) -> Option<f64> {
+        let mean = |i: usize| self.hours[i] / self.visits[i] as f64;
+        let known = || (0..=100).filter(|i| self.visits[*i] > 0);
+        let learned = known().count();
+        if learned < MIN_LEARNED {
+            return None;
+        }
+        // Points never passed through are assumed to be average.
+        let typical = known().map(mean).sum::<f64>() / learned as f64;
+        Some(
+            points
+                .map(|i| match self.visits[i as usize] {
+                    0 => typical,
+                    _ => mean(i as usize),
+                })
+                .sum(),
+        )
+    }
+}
+
 /// How long this mouse takes to discharge, learned from its own history.
 ///
 /// CrazyLight mice report 5% steps, and the steps are far from equal: one can
@@ -197,10 +242,7 @@ pub fn parse(contents: &str, at: u64) -> Vec<Sample> {
 /// therefore wrong even with enough data, so the time spent on each percentage
 /// point is averaged over every recorded discharge instead.
 struct Profile {
-    hours: [f64; 101],
-    visits: [u32; 101],
-    /// Smallest drop seen, i.e. the gauge's resolution.
-    step: u8,
+    curve: Curve,
     /// Hours in use, and hours elapsed, while discharging.
     awake: f64,
     wall: f64,
@@ -213,9 +255,7 @@ impl Profile {
     fn learn(samples: &[Sample]) -> Option<Self> {
         let last = samples.last()?;
         let mut p = Self {
-            hours: [0.0; 101],
-            visits: [0; 101],
-            step: 100,
+            curve: Curve::new(),
             awake: 0.0,
             wall: 0.0,
             level: last.percent.min(100),
@@ -247,13 +287,9 @@ impl Profile {
                 *spent += hours;
             }
             if percent < *level {
-                let drop = *level - percent;
-                p.step = p.step.min(drop);
+                p.curve.step = p.curve.step.min(*level - percent);
                 if *whole {
-                    for point in percent + 1..=*level {
-                        p.hours[point as usize] += *spent / drop as f64;
-                        p.visits[point as usize] += 1;
-                    }
+                    p.curve.add(percent + 1..=*level, *spent);
                 }
                 run = Some((percent, 0.0, true));
             }
@@ -267,21 +303,9 @@ impl Profile {
 
     /// Hours of use until the gauge falls to `target`, or None while learning.
     fn use_until(&self, target: u8) -> Option<f64> {
-        let known = || (1..=100).filter(|i| self.visits[*i] > 0);
-        let mean = |i: usize| self.hours[i] / self.visits[i] as f64;
-        let learned = known().count();
-        if learned < MIN_LEARNED {
-            return None;
-        }
-        // Levels never discharged through are assumed to be average.
-        let typical = known().map(mean).sum::<f64>() / learned as f64;
-        let cost = |i: u8| match self.visits[i as usize] {
-            0 => typical,
-            _ => mean(i as usize),
-        };
-        let next = self.level.saturating_sub(self.step).max(target);
-        let current: f64 = (next + 1..=self.level).map(cost).sum();
-        let below: f64 = (target + 1..=next).map(cost).sum();
+        let next = self.level.saturating_sub(self.curve.step).max(target);
+        let current = self.curve.total(next + 1..=self.level)?;
+        let below = self.curve.total(target + 1..=next)?;
         Some((current - self.spent).max(0.0) + below)
     }
 
@@ -306,6 +330,51 @@ pub fn estimate(samples: &[Sample], at: u64) -> Option<Estimate> {
         rate: profile.level as f64 / use_hours,
         wall_hours: profile.stretch().map(|f| use_hours * f),
     })
+}
+
+/// Hours until a charging mouse reports 100%, learned from earlier charges.
+/// The last step alone can take as long as everything from 45% up to it.
+pub fn time_to_full(samples: &[Sample], at: u64) -> Option<f64> {
+    let last = samples.last()?;
+    if !last.charging || last.at > at || at - last.at > MAX_GAP {
+        return None;
+    }
+    let mut curve = Curve::new();
+    // (level, when it was first seen, whether its beginning was observed)
+    let mut run: Option<(u8, u64, bool)> = None;
+    let mut previous = 0;
+    for s in samples {
+        let percent = s.percent.min(100);
+        // A mouse that went quiet charges on, so the time still counts, but when
+        // the level changed in between is unknown.
+        let seen = s.at.saturating_sub(previous) <= MAX_GAP;
+        previous = s.at;
+        run = match run {
+            _ if !s.charging => None,
+            Some((level, since, whole)) if percent > level => {
+                curve.step = curve.step.min(percent - level);
+                if whole && seen {
+                    curve.add(level..=percent - 1, (s.at - since) as f64 / 3600.0);
+                }
+                Some((percent, s.at, seen))
+            }
+            Some((level, _, _)) if percent < level => Some((percent, s.at, false)),
+            None => Some((percent, s.at, false)),
+            same => same,
+        };
+    }
+    let (level, since, _) = run?;
+    if level == 100 {
+        return Some(0.0);
+    }
+    let next = level.saturating_add(curve.step).min(100);
+    let current = curve.total(level..=next - 1)?;
+    let above = if next < 100 {
+        curve.total(next..=99)?
+    } else {
+        0.0
+    };
+    Some((current - (at - since) as f64 / 3600.0).max(0.0) + above)
 }
 
 #[cfg(test)]
@@ -383,6 +452,46 @@ mod tests {
             unplugged.use_hours,
         );
     }
+    /// 5% steps from 30%: 6 min each, but 42 min on the last one.
+    fn charge(samples: &mut Vec<Sample>, up_to: u8) {
+        let from = samples.len();
+        for percent in (30..=up_to).step_by(5) {
+            at_level(samples, percent, if percent == 95 { 21 } else { 3 });
+        }
+        samples[from..].iter_mut().for_each(|s| s.charging = true);
+    }
+    #[test]
+    fn time_to_full_follows_earlier_charges() {
+        let mut s = Vec::new();
+        charge(&mut s, 60);
+        // The first level is never whole, so 35-60% is learned: 25 points.
+        assert!(time_to_full(&s, end(&s)).is_some());
+        let mut s = Vec::new();
+        charge(&mut s, 55);
+        assert!(time_to_full(&s, end(&s)).is_none());
+        let mut s = Vec::new();
+        charge(&mut s, 100);
+        assert_eq!(time_to_full(&s, end(&s)), Some(0.0));
+        at_level(&mut s, 80, 1);
+        assert!(time_to_full(&s, end(&s)).is_none()); // unplugged
+        charge(&mut s, 80);
+        // 4 of 6 minutes at 80% are over; then 85, 90 and the slow 95.
+        close(time_to_full(&s, end(&s)).unwrap() * 60.0, 2.0 + 12.0 + 42.0);
+        assert!(time_to_full(&s, end(&s) + MAX_GAP + 1).is_none());
+    }
+    #[test]
+    fn a_level_change_while_quiet_is_not_learned() {
+        let mut s = Vec::new();
+        charge(&mut s, 100);
+        at_level(&mut s, 80, 1);
+        charge(&mut s, 50);
+        let expected = time_to_full(&s, end(&s)).unwrap();
+        // The first charge again, asleep for 8 h before reaching 100%.
+        let mut quiet = s.clone();
+        let full = quiet.iter().position(|s| s.percent == 100).unwrap();
+        quiet[full..].iter_mut().for_each(|s| s.at += 8 * 3600);
+        assert!(time_to_full(&quiet, end(&quiet)).unwrap() < expected);
+    }
     #[test]
     fn needs_enough_discharge_and_a_fresh_reading() {
         assert!(estimate(&[], 0).is_none());
@@ -439,6 +548,29 @@ mod tests {
                  mean error {:.1} h of use, {:.1} calendar h",
                 used / shown.max(1) as f64,
                 wall / shown.max(1) as f64
+            );
+        }
+        let mut start = 0;
+        for i in 1..s.len() {
+            if !s[i].charging || s[i].at - s[i - 1].at > MAX_GAP {
+                start = i + usize::from(!s[i].charging);
+            }
+            if s[i].percent < 100 || s[i - 1].percent == 100 || !s[i].charging || start >= i {
+                continue;
+            }
+            let (mut shown, mut off) = (0, 0.0);
+            for j in start..i {
+                if let Some(hours) = time_to_full(&s[..=j], s[j].at) {
+                    shown += 1;
+                    off += (hours * 60.0 - (s[i].at - s[j].at) as f64 / 60.0).abs();
+                }
+            }
+            println!(
+                "charge from {}%, {} min: shown for {shown}/{}, mean error {:.1} min",
+                s[start].percent,
+                (s[i].at - s[start].at) / 60,
+                i - start,
+                off / shown.max(1) as f64
             );
         }
         let last = s.last().unwrap();

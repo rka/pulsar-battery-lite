@@ -14,7 +14,7 @@ The percentage appears in the tray (check the **^** overflow). Green means
 charging, orange means 20% or below, and grey means the last known value.
 
 - **Double-click** the tray icon to open the battery window with the estimated
-  time to empty and 24H / 7D / 30D history. Keys: **←/→** range, **R** refresh,
+  time to empty (or to full while charging) and 24H / 7D / 30D history. Keys: **←/→** range, **R** refresh,
   **Esc** hide.
   Estimates are learned from your own history and read **LEARNING** until about a
   quarter of a charge has been recorded.
@@ -56,7 +56,8 @@ cargo test
 cargo build --release
 ```
 
-`--check` reads the battery once, and `--preview-window` shows the window with demo data.
+`--check` reads the battery once, and `--preview-window` shows the window with demo data
+(add `--charging` for the charging view).
 
 To release, update the version in `Cargo.toml` and `CHANGELOG.md`, then push a
 matching tag such as `v0.6.0`; GitHub Actions tests, builds and publishes it.

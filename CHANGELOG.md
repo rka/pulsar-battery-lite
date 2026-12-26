@@ -1,5 +1,10 @@
 # Changes
 
+## 0.7.0
+
+- Show the time to full while charging, learned from your earlier charges. It
+  allows for the slow last step: 95% to 100% alone can take 40 minutes.
+
 ## 0.6.0
 
 - One-click updates: the app checks this project's GitHub releases once a day and
