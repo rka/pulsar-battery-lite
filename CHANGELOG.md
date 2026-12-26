@@ -1,5 +1,17 @@
 # Changes
 
+## 0.5.0
+
+- Fix the drain rate and time to empty, which almost never appeared and were far
+  off when they did. They expected smooth readings, but the mouse reports uneven
+  5% steps. The app now learns how long each part of the charge lasts from its
+  own history, and shows the drain rate while charging too.
+- Time to empty is now in calendar time at your usual daily use. The new
+  "Use left" row is hours of actual use; time asleep does not count.
+- Keep the history file if it cannot be read at startup (it was overwritten), and
+  skip damaged rows instead of rejecting the whole file.
+- Dim the % sign in the large readout so 100% no longer looks like 1002.
+
 ## 0.4.0
 
 - Support the whole Pulsar CrazyLight family (identity CID 87, models 1-125),

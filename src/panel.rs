@@ -4,7 +4,7 @@
 //! monospace labels, dot leaders, bracketed key hints and ● battery cells.
 //! Everything is painted with GDI; there are no child controls.
 use crate::{
-    history::{self, Estimate, Sample},
+    history::{self, Sample},
     model::Battery,
     tray::wide,
 };
@@ -557,6 +557,8 @@ unsafe fn matrix(g: &Grid, col: i32, row: i32, rows: i32, text: &str, rgb: u32) 
             .iter()
             .find(|(c, _)| *c == ch)
             .map_or([0; 7], |(_, b)| *b);
+        // At 5×7 a bright % is easily misread as another digit ("1002").
+        let rgb = if ch == '%' && rgb == TEXT { T50 } else { rgb };
         let gx = col + i as i32 * 6;
         for (y, line) in bits.iter().enumerate() {
             for x in 0..5 {
@@ -621,6 +623,15 @@ fn duration(hours: f64) -> String {
     }
 }
 
+/// Hours of use stay in hours: a "day" of use is ambiguous.
+fn duration_in_use(hours: f64) -> String {
+    if hours >= 10.0 {
+        format!("~{hours:.0}H")
+    } else {
+        duration(hours)
+    }
+}
+
 fn clock(epoch: u64) -> String {
     unsafe {
         let t = (epoch + 11_644_473_600) * 10_000_000;
@@ -672,7 +683,7 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
     };
     let live = !snap.stale && snap.current.is_some();
     let charging = live && snap.current.is_some_and(|b| b.charging);
-    let estimate = if live && !charging {
+    let estimate = if live {
         history::estimate(&snap.samples, at)
     } else {
         None
@@ -762,20 +773,26 @@ unsafe fn paint(s: &mut State, dc: HDC, client: &RECT) {
     } else if !live {
         "--".into()
     } else {
-        estimate.map_or("LEARNING".into(), |e: Estimate| duration(e.hours))
+        // Until a full day is known there is no usual daily use to project.
+        estimate.map_or("LEARNING".into(), |e| {
+            e.wall_hours.map_or("LEARNING".into(), duration)
+        })
     };
-    let rate = estimate.map_or("--".into(), |e| format!("{:.1}%/H", e.rate));
+    let missing = || if live { "LEARNING" } else { "--" }.to_string();
+    let in_use = estimate.map_or_else(missing, |e| duration_in_use(e.use_hours));
+    let rate = estimate.map_or_else(missing, |e| format!("{:.1}%/H", e.rate));
     let read = snap.read_at.map_or("--".into(), clock);
     let value_color = if live { TEXT } else { T50 };
     for (i, (label, value)) in [
         ("TIME TO EMPTY", left),
-        ("DRAIN RATE", rate),
+        ("USE LEFT", in_use),
+        ("DRAIN IN USE", rate),
         ("LAST READING", read),
     ]
     .iter()
     .enumerate()
     {
-        g.leader(28, RIGHT, 5 + i as i32, label, value, value_color);
+        g.leader(28, RIGHT, 4 + i as i32, label, value, value_color);
     }
 
     // Only problems get a line of text; it replaces the footer key hint.
@@ -980,20 +997,29 @@ pub fn demo() -> Snapshot {
         // higher while charging, with sub-percent movement.
         let mv = 3550.0 + percent * 6.3 + if charging { 40.0 } else { 0.0 };
         samples.push(Sample {
-            at: at - 86400 + t,
+            at: at - 3 * 86400 + t,
             percent: p,
             charging,
             millivolts: Some(mv.round() as u16),
         });
     };
+    // Two earlier days of use with a night's sleep between them, so that the
+    // estimate has a discharge to learn from; then the last 24 hours.
     for i in 0..=300u64 {
-        push(i * 120, 64.0 - i as f64 * 0.14, false); // 10 h discharge
+        push(i * 120, 100.0 - i as f64 * 0.06, false);
+    }
+    for i in 0..=300u64 {
+        push(86400 + i * 120, 82.0 - i as f64 * 0.06, false);
+    }
+    const TODAY: u64 = 2 * 86400;
+    for i in 0..=300u64 {
+        push(TODAY + i * 120, 64.0 - i as f64 * 0.14, false); // 10 h discharge
     }
     for i in 0..=60u64 {
-        push(39600 + i * 120, 22.0 + i as f64 * 1.3, true); // charge after a sleep gap
+        push(TODAY + 39600 + i * 120, 22.0 + i as f64 * 1.3, true); // charge after a sleep gap
     }
     for i in 0..=350u64 {
-        push(46800 + i * 112, 100.0 - i as f64 * 0.045, false);
+        push(TODAY + 46800 + i * 112, 100.0 - i as f64 * 0.045, false);
     }
     let last = *samples.last().unwrap();
     Snapshot {

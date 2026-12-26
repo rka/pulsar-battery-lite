@@ -14,6 +14,8 @@ last known value.
 - **Double-click** the tray icon to open the battery window with the estimated
   time to empty and 24H / 7D / 30D history. Keys: **←/→** range, **R** refresh,
   **Esc** hide.
+  Estimates are learned from your own history and read **LEARNING** until about a
+  quarter of a charge has been recorded.
 - **Right-click** for refresh, **Start with Windows** and **Exit**.
 - Reminders appear at 20% and 5%.
 

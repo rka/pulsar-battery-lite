@@ -20,10 +20,19 @@ pub struct Sample {
     pub millivolts: Option<u16>,
 }
 
+/// Discharge points (percent) that must have been observed before estimating.
+const MIN_LEARNED: usize = 25;
+/// Larger rises without a charging sample mean the mouse was charged unseen.
+const GAUGE_NOISE: u8 = 5;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Estimate {
-    pub hours: f64,
+    /// Hours of actual use left; time asleep does not count.
+    pub use_hours: f64,
+    /// Average drain per hour of use from here to empty.
     pub rate: f64,
+    /// Calendar hours left at the usual amount of daily use, once a day is known.
+    pub wall_hours: Option<f64>,
 }
 
 pub fn now() -> u64 {
@@ -58,19 +67,26 @@ impl History {
         };
         match fs::File::open(&path) {
             Ok(file) => {
-                let mut contents = String::new();
-                if let Err(e) = file.take(READ_LIMIT).read_to_string(&mut contents) {
-                    result.error = Some(e.to_string());
+                let mut bytes = Vec::new();
+                if let Err(e) = file.take(READ_LIMIT).read_to_end(&mut bytes) {
+                    // Saving would replace the unread file, so leave it alone.
+                    result.path = None;
+                    result.error = Some(format!("History could not be read: {e}"));
                 } else {
+                    // Damaged rows are skipped by `parse`; keep the rest.
+                    let mut contents = String::from_utf8_lossy(&bytes).into_owned();
                     // A capped read can end mid-row ("…,9" of "…,95"); drop that fragment.
-                    if contents.len() as u64 == READ_LIMIT {
+                    if bytes.len() as u64 == READ_LIMIT {
                         contents.truncate(contents.rfind('\n').map_or(0, |i| i + 1));
                     }
                     result.samples = parse(&contents, now());
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => result.error = Some(e.to_string()),
+            Err(e) => {
+                result.path = None;
+                result.error = Some(format!("History could not be read: {e}"));
+            }
         }
         result
     }
@@ -174,109 +190,259 @@ pub fn parse(contents: &str, at: u64) -> Vec<Sample> {
     result
 }
 
-pub fn estimate(samples: &[Sample], at: u64) -> Option<Estimate> {
-    let last = *samples.last()?;
-    if last.charging || at.saturating_sub(last.at) > MAX_GAP || last.at > at {
-        return None;
-    }
-    let mut start = samples.len() - 1;
-    while start > 0 {
-        let previous = samples[start - 1];
-        let current = samples[start];
-        if previous.charging
-            || current.at <= previous.at
-            || current.at - previous.at > MAX_GAP
-            || last.at - previous.at > 6 * 3600
-            || current.percent > previous.percent
-        {
-            break;
+/// How long this mouse takes to discharge, learned from its own history.
+///
+/// CrazyLight mice report 5% steps, and the steps are far from equal: one can
+/// last an hour near 70% and six near 30%. A line through recent readings is
+/// therefore wrong even with enough data, so the time spent on each percentage
+/// point is averaged over every recorded discharge instead.
+struct Profile {
+    hours: [f64; 101],
+    visits: [u32; 101],
+    /// Smallest drop seen, i.e. the gauge's resolution.
+    step: u8,
+    /// Hours in use, and hours elapsed, while discharging.
+    awake: f64,
+    wall: f64,
+    level: u8,
+    /// Hours of use already spent on the current level.
+    spent: f64,
+}
+
+impl Profile {
+    fn learn(samples: &[Sample]) -> Option<Self> {
+        let last = samples.last()?;
+        let mut p = Self {
+            hours: [0.0; 101],
+            visits: [0; 101],
+            step: 100,
+            awake: 0.0,
+            wall: 0.0,
+            level: last.percent.min(100),
+            spent: 0.0,
+        };
+        // (level, hours of use on it, whether its beginning was observed)
+        let mut run: Option<(u8, f64, bool)> = None;
+        let mut previous = last.at;
+        for s in samples {
+            let percent = s.percent.min(100);
+            let hours = s.at.saturating_sub(previous) as f64 / 3600.0;
+            let in_use = s.at.saturating_sub(previous) <= MAX_GAP;
+            previous = s.at;
+            if s.charging {
+                run = None;
+                continue;
+            }
+            let Some((level, spent, whole)) = &mut run else {
+                run = Some((percent, 0.0, percent == 100));
+                continue;
+            };
+            if percent > *level + GAUGE_NOISE {
+                run = Some((percent, 0.0, percent == 100));
+                continue;
+            }
+            p.wall += hours;
+            if in_use {
+                p.awake += hours;
+                *spent += hours;
+            }
+            if percent < *level {
+                let drop = *level - percent;
+                p.step = p.step.min(drop);
+                if *whole {
+                    for point in percent + 1..=*level {
+                        p.hours[point as usize] += *spent / drop as f64;
+                        p.visits[point as usize] += 1;
+                    }
+                }
+                run = Some((percent, 0.0, true));
+            }
         }
-        start -= 1;
+        if let Some((level, spent, _)) = run {
+            p.level = level;
+            p.spent = spent;
+        }
+        Some(p)
     }
-    let data = &samples[start..];
-    let elapsed = last.at - data[0].at;
-    let drop = data[0].percent.saturating_sub(last.percent);
-    let mut levels = [false; 101];
-    for s in data {
-        levels[s.percent as usize] = true;
+
+    /// Hours of use until the gauge falls to `target`, or None while learning.
+    fn use_until(&self, target: u8) -> Option<f64> {
+        let known = || (1..=100).filter(|i| self.visits[*i] > 0);
+        let mean = |i: usize| self.hours[i] / self.visits[i] as f64;
+        let learned = known().count();
+        if learned < MIN_LEARNED {
+            return None;
+        }
+        // Levels never discharged through are assumed to be average.
+        let typical = known().map(mean).sum::<f64>() / learned as f64;
+        let cost = |i: u8| match self.visits[i as usize] {
+            0 => typical,
+            _ => mean(i as usize),
+        };
+        let next = self.level.saturating_sub(self.step).max(target);
+        let current: f64 = (next + 1..=self.level).map(cost).sum();
+        let below: f64 = (target + 1..=next).map(cost).sum();
+        Some((current - self.spent).max(0.0) + below)
     }
-    if elapsed < 1800 || drop < 5 || levels.iter().filter(|v| **v).count() < 3 {
+
+    /// Calendar hours per hour of use.
+    fn stretch(&self) -> Option<f64> {
+        (self.wall >= 24.0 && self.awake > 0.0).then(|| self.wall / self.awake)
+    }
+}
+
+pub fn estimate(samples: &[Sample], at: u64) -> Option<Estimate> {
+    let last = samples.last()?;
+    if last.at > at || at - last.at > MAX_GAP {
         return None;
     }
-    // Linear fit over the most recent continuous discharge, using real elapsed
-    // hours. Refuse flat/noisy/charging data rather than inventing a countdown.
-    let n = data.len() as f64;
-    let mean_x = data
-        .iter()
-        .map(|s| (s.at - data[0].at) as f64 / 3600.0)
-        .sum::<f64>()
-        / n;
-    let mean_y = data.iter().map(|s| s.percent as f64).sum::<f64>() / n;
-    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
-    for s in data {
-        let x = (s.at - data[0].at) as f64 / 3600.0 - mean_x;
-        let y = s.percent as f64 - mean_y;
-        xx += x * x;
-        xy += x * y;
-        yy += y * y;
-    }
-    if xx <= 0.0 || yy <= 0.0 {
+    let profile = Profile::learn(samples)?;
+    let use_hours = profile.use_until(0)?;
+    if use_hours <= 0.0 {
         return None;
     }
-    let rate = -xy / xx;
-    let r_squared = xy * xy / (xx * yy);
-    let hours = last.percent as f64 / rate;
-    if !hours.is_finite() || rate <= 0.0 || r_squared < 0.6 {
-        return None;
-    }
-    Some(Estimate { hours, rate })
+    Some(Estimate {
+        use_hours,
+        rate: profile.level as f64 / use_hours,
+        wall_hours: profile.stretch().map(|f| use_hours * f),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn series() -> Vec<Sample> {
-        (0..=60)
-            .map(|i| Sample {
-                at: 10000 + i * 120,
-                percent: 100 - (i / 6) as u8,
+    fn at_level(samples: &mut Vec<Sample>, percent: u8, readings: u64) {
+        for _ in 0..readings {
+            samples.push(Sample {
+                at: samples.last().map_or(10_000, |s| s.at + 120),
+                percent,
                 charging: false,
-                millivolts: Some(4180 - i as u16 * 2),
-            })
-            .collect()
+                millivolts: None,
+            });
+        }
+    }
+    /// 5% steps like the real gauge: an hour each above 50%, three below.
+    fn discharge(samples: &mut Vec<Sample>, down_to: u8) {
+        for percent in (down_to..=100).rev().step_by(5) {
+            at_level(samples, percent, if percent > 50 { 30 } else { 90 });
+        }
+    }
+    fn end(samples: &[Sample]) -> u64 {
+        samples.last().unwrap().at
+    }
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 0.1, "{a} is not close to {b}");
     }
     #[test]
-    fn fits_measured_stepwise_discharge() {
-        let s = series();
-        let e = estimate(&s, s.last().unwrap().at).unwrap();
-        assert!((e.rate - 5.0).abs() < 0.15);
-        assert!((e.hours - 18.0).abs() < 0.6);
+    fn estimates_from_five_percent_steps() {
+        let mut s = Vec::new();
+        discharge(&mut s, 75);
+        at_level(&mut s, 70, 1);
+        // Six 1 h steps learned; the remaining 70% is assumed similar.
+        let e = estimate(&s, end(&s)).unwrap();
+        close(e.use_hours, 14.0);
+        close(e.rate, 5.0);
     }
     #[test]
-    fn requires_duration_drops_and_multiple_levels() {
-        let mut s = series();
-        s.iter_mut().for_each(|s| s.percent = 100);
-        assert!(estimate(&s, 17200).is_none());
-        s.iter_mut()
-            .for_each(|s| s.percent = if s.at < 13600 { 100 } else { 95 });
-        assert!(estimate(&s, 17200).is_none());
-        let short = &series()[..10];
-        assert!(estimate(short, short.last().unwrap().at).is_none());
+    fn uses_the_learned_curve_not_a_straight_line() {
+        let mut s = Vec::new();
+        discharge(&mut s, 5);
+        at_level(&mut s, 100, 1);
+        // 10 steps of 1 h, 9 of 3 h, and an average step for the unseen last 5%.
+        let e = estimate(&s, end(&s)).unwrap();
+        close(e.use_hours, 37.0 + 37.0 / 19.0);
+        at_level(&mut s, 100, 15);
+        close(e.use_hours - estimate(&s, end(&s)).unwrap().use_hours, 0.5);
     }
     #[test]
-    fn charging_gap_rise_and_staleness_break_the_fit() {
-        let s = series();
-        let end = s.last().unwrap().at;
-        assert!(estimate(&s, end + MAX_GAP + 1).is_none());
-        let mut charging = s.clone();
-        charging.last_mut().unwrap().charging = true;
-        assert!(estimate(&charging, end).is_none());
-        let mut gap = s.clone();
-        gap.last_mut().unwrap().at += MAX_GAP + 1;
-        assert!(estimate(&gap, end + MAX_GAP + 1).is_none());
-        let mut rise = s;
-        rise.last_mut().unwrap().percent = 95;
-        assert!(estimate(&rise, end).is_none());
+    fn sleep_counts_as_calendar_time_but_not_use() {
+        let mut s = Vec::new();
+        discharge(&mut s, 5);
+        at_level(&mut s, 100, 1);
+        let awake = estimate(&s, end(&s)).unwrap();
+        let mut slept = s.clone();
+        let half = slept.len() / 2;
+        slept[half..].iter_mut().for_each(|s| s.at += 38 * 3600);
+        let e = estimate(&slept, end(&slept)).unwrap();
+        close(e.use_hours, awake.use_hours);
+        close(awake.wall_hours.unwrap() / awake.use_hours, 1.0);
+        close(e.wall_hours.unwrap() / e.use_hours, 2.0);
+    }
+    #[test]
+    fn charging_keeps_the_learned_rate_and_is_not_learned_from() {
+        let mut s = Vec::new();
+        discharge(&mut s, 5);
+        at_level(&mut s, 100, 1);
+        let unplugged = estimate(&s, end(&s)).unwrap();
+        s.pop();
+        at_level(&mut s, 100, 60);
+        let n = s.len();
+        s[n - 60..].iter_mut().for_each(|s| s.charging = true);
+        close(
+            estimate(&s, end(&s)).unwrap().use_hours,
+            unplugged.use_hours,
+        );
+    }
+    #[test]
+    fn needs_enough_discharge_and_a_fresh_reading() {
+        assert!(estimate(&[], 0).is_none());
+        let mut s = Vec::new();
+        at_level(&mut s, 100, 600);
+        assert!(estimate(&s, end(&s)).is_none());
+        at_level(&mut s, 95, 30);
+        at_level(&mut s, 90, 30);
+        assert!(estimate(&s, end(&s)).is_none());
+        let mut s = Vec::new();
+        discharge(&mut s, 50);
+        assert!(estimate(&s, end(&s)).is_some());
+        assert!(estimate(&s, end(&s) + MAX_GAP + 1).is_none());
+        assert!(estimate(&s, end(&s) - 1).is_none());
+    }
+    /// Replays a real history file: at every reading, predicts the time to 15%
+    /// from earlier readings only and compares it with what happened.
+    /// `PULSAR_HISTORY=battery.csv cargo test --release backtest -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a recorded history file"]
+    fn backtest() {
+        let path = std::env::var("PULSAR_HISTORY").expect("set PULSAR_HISTORY");
+        let s = parse(&fs::read_to_string(path).unwrap(), now());
+        let mut start = 0;
+        for i in 1..s.len() {
+            if s[i].charging || s[i].percent > s[i - 1].percent + GAUGE_NOISE {
+                start = i;
+            }
+            if s[i].percent > 15 || s[i - 1].percent <= 15 || s[i].charging {
+                continue;
+            }
+            let (mut n, mut shown, mut used, mut wall) = (0, 0, 0.0, 0.0);
+            let mut awake = 0.0;
+            for j in (start..i).rev() {
+                let dt = s[j + 1].at - s[j].at;
+                if dt <= MAX_GAP {
+                    awake += dt as f64 / 3600.0;
+                }
+                if s[j].charging {
+                    continue;
+                }
+                n += 1;
+                let p = Profile::learn(&s[..=j]).unwrap();
+                let Some(hours) = p.use_until(15) else {
+                    continue;
+                };
+                shown += 1;
+                used += (hours - awake).abs();
+                let actual = (s[i].at - s[j].at) as f64 / 3600.0;
+                wall += (hours * p.stretch().unwrap_or(1.0) - actual).abs();
+            }
+            println!(
+                "{awake:.1} h of use: estimate shown for {shown}/{n} readings, \
+                 mean error {:.1} h of use, {:.1} calendar h",
+                used / shown.max(1) as f64,
+                wall / shown.max(1) as f64
+            );
+        }
+        let last = s.last().unwrap();
+        println!("now: {last:?} {:?}", estimate(&s, last.at));
     }
     #[test]
     fn parser_rejects_corrupt_future_and_out_of_order_rows() {
